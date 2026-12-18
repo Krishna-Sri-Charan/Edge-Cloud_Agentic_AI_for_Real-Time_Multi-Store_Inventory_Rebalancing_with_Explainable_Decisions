@@ -48,8 +48,8 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | Q3 | Medium | Negative sales values, duplicate product lines, empty `products`, and 50,000-element `recent_sales` all accepted | Reproduced: all HTTP 200 |
 | Q4 | Medium | CORS allows every origin (`*`) | Preflight returned `allow-origin: *` |
 | Q5 | Medium | `/reset` and `/coordinate` unauthenticated whenever `API_KEY` is unset | Reproduced: `/reset` → 200 |
-| Q6 | Medium | No automated test framework; `smoke_test.py` is a script. No API tests, no CI, no linter | No `tests/`, `.github/`, `pyproject.toml` |
-| Q7 | Medium | Dependencies unpinned (`>=` only), no lockfile | Already caused one failure (pandas 3.0 dtype change) |
+| Q6 | Medium | **Resolved (Phase 1):** Automated pytest suite (`40 passed, 10 xfailed`), FastAPI API tests, slow golden regression test, Ruff lint-only config, and multi-OS CI workflow added | `tests/`, `pyproject.toml`, `.github/workflows/ci.yml` |
+| Q7 | Medium | **Resolved (Phase 1):** Dependencies pinned in `requirements.lock` (65 packages, Python 3.11 & 3.12 compatible); ranges preserved in `requirements.txt` and `deploy/requirements-cloud.txt` | `requirements.lock` (`pip check` passes) |
 | Q8 | Medium | State is in memory; restart loses transfer history and risks re-delivering transfers | `StateStore` |
 | Q9 | Low | `datetime.utcnow` deprecated (6 uses) | `common/schemas.py`, `cloud_service/*` |
 | Q10 | Low | `print()` used instead of `logging` in services | grep |
@@ -61,8 +61,8 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 
 | Phase | Title | Tier | Status |
 |---|---|---|---|
-| 0 | Baseline and guardrails | 1 | not started |
-| 1 | Test foundation, CI, dependency pinning | 1 | not started |
+| 0 | Baseline and guardrails | 1 | done (`docs/baseline_pip_freeze.txt`, `/audit`) |
+| 1 | Test foundation, CI, dependency pinning | 1 | done (`40 passed, 10 xfailed`; `33 passed, 0 failed`; `ruff check .` passed) |
 | 2 | Correctness and input validation | 1 | not started |
 | 3 | Specification gap closure (forecast endpoint) | 1 | not started |
 | 4 | Early provisional deployment | 1 | not started |

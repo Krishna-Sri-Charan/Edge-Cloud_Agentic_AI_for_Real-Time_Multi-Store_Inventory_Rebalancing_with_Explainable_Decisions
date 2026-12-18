@@ -1,0 +1,22 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "slow: slow end-to-end golden regression tests",
+]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = [".venv", "data", "reports", "ml_models/artifacts"]
+
+[tool.ruff.lint]
+# Lint-only mode; do not reformat existing files.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pre-existing lint items in untouched files; do not modify production code in Phase 1.
+"agents/coordinator_agent.py" = ["F841"]
+"scripts/analyse_demand_correlation.py" = ["F541"]
+"simulation/adapt_dataset.py" = ["F401"]
+"simulation/replay_model.py" = ["F401"]
+"simulation/run_matcher_comparison.py" = ["E741"]
