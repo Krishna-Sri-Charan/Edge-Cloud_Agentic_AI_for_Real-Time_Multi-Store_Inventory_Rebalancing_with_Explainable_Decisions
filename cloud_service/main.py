@@ -1,0 +1,302 @@
+"""
+Cloud service - the central brain.
+
+Run locally:
+    uvicorn cloud_service.main:app --reload --port 8000
+
+Deployed (free tier):
+    uvicorn cloud_service.main:app --host 0.0.0.0 --port $PORT
+
+Responsibilities
+----------------
+* receive state updates from every edge node (POST /api/v1/state)
+* run the demand forecasting model
+* run the Store Agent evaluation and the Coordinator Agent
+* hand transfer recommendations back to the edge nodes
+* serve everything the dashboard needs (GET /api/v1/snapshot)
+
+Interactive API docs are generated automatically at /docs - open that during
+the viva, it is the quickest way to show the API surface.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import List, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from agents.coordinator_agent import CoordinatorAgent
+from agents.explainer import Explainer
+from agents.store_agent import StoreAgent
+from common.config import api_key, load_config
+from common.schemas import (
+    Alert,
+    CoordinationResult,
+    ProductMetrics,
+    Snapshot,
+    StateUpdateResponse,
+    StoreStateUpdate,
+    TransferRecommendation,
+)
+from cloud_service.state_store import StateStore
+from ml_models.forecaster import DemandForecaster
+
+# --------------------------------------------------------------------------- #
+# Start-up: load config + model once, reuse for every request
+# --------------------------------------------------------------------------- #
+cfg = load_config()
+forecaster = DemandForecaster.load(store_ids=cfg.store_ids, product_ids=cfg.product_ids)
+explainer = Explainer(
+    horizon_days=cfg.policy.forecast_horizon_days,
+    top_features=forecaster.top_features(3),
+)
+coordinator = CoordinatorAgent(cfg, explainer=explainer)
+store_agents = {s.id: StoreAgent(cfg, s.id, forecaster) for s in cfg.stores}
+state = StateStore()
+
+app = FastAPI(
+    title=cfg.meta.get("project_name", "Inventory Rebalancing Cloud"),
+    version="1.0.0",
+    description=(
+        "Cloud coordinator for edge-cloud agentic inventory rebalancing. "
+        "Edge nodes POST their state; the coordinator returns explainable transfers."
+    ),
+)
+
+# The dashboard may run on a different port/host, so allow browser calls.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    """No-op when API_KEY is empty (the default for a local demo)."""
+    expected = api_key()
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+
+# --------------------------------------------------------------------------- #
+# Core logic
+# --------------------------------------------------------------------------- #
+def evaluate_store(update: StoreStateUpdate) -> List[ProductMetrics]:
+    """Run this store's Store Agent over the state it just reported."""
+    agent = store_agents.get(update.store_id)
+    if agent is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown store '{update.store_id}'. Configured: {cfg.store_ids}",
+        )
+    return agent.evaluate_all(update.products, update.as_of_date)
+
+
+def maybe_coordinate(sim_day: int) -> Optional[CoordinationResult]:
+    """
+    Run the Coordinator once per simulated day, after every store has reported.
+
+    Waiting for all stores matters: the coordinator can only balance the
+    network if it can see the whole network. Running it once per day also
+    prevents the same shortage being 'fixed' several times before the first
+    shipment arrives.
+    """
+    if state.last_coordinated_day >= sim_day:
+        return state.last_result
+    if not state.all_stores_reported_day(cfg.store_ids, sim_day):
+        return None
+
+    result = coordinator.coordinate(state.all_metrics(), sim_day=sim_day)
+    state.register_result(result)
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
+@app.get("/", tags=["meta"])
+def root():
+    return {
+        "service": cfg.meta.get("project_name"),
+        "status": "running",
+        "forecaster": forecaster.describe(),
+        "stores": cfg.store_ids,
+        "products": len(cfg.products),
+        "docs": "/docs",
+    }
+
+
+@app.get("/health", tags=["meta"])
+def health():
+    return {
+        "status": "ok",
+        "uptime_seconds": round((datetime.utcnow() - state.started_at).total_seconds(), 1),
+        "sim_day": state.sim_day,
+        "stores_reporting": state.stores_reporting(),
+        "forecaster_trained": forecaster.is_trained,
+    }
+
+
+@app.get("/api/v1/config", tags=["meta"])
+def get_config():
+    """Config the dashboard needs to render thresholds and labels."""
+    return {
+        "stores": [{"id": s.id, "name": s.name} for s in cfg.stores],
+        "products": [{"id": p.id, "name": p.name, "category": p.category} for p in cfg.products],
+        "policy": cfg.policy.__dict__,
+        "costs": cfg.costs.__dict__,
+        "currency": cfg.meta.get("currency", "INR"),
+        "forecaster": forecaster.describe(),
+    }
+
+
+@app.post("/api/v1/state", response_model=StateUpdateResponse, tags=["edge"])
+def post_state(update: StoreStateUpdate, _: None = Depends(require_api_key)):
+    """
+    Edge -> Cloud heartbeat.
+
+    The edge node posts its inventory and recent sales; the cloud replies with
+    this store's metrics and any transfers it must ship out or expect to
+    receive. One round trip per tick keeps the protocol simple.
+    """
+    state.record_state(update)
+    metrics = evaluate_store(update)
+    state.record_metrics(update.store_id, metrics)
+
+    maybe_coordinate(update.sim_day)
+
+    pending = state.pop_transfers_for(update.store_id)
+    outgoing = [t for t in pending if t.from_store_id == update.store_id]
+    incoming = [t for t in pending if t.to_store_id == update.store_id]
+
+    return StateUpdateResponse(
+        store_id=update.store_id,
+        sim_day=update.sim_day,
+        metrics=metrics,
+        transfers_out=outgoing,
+        transfers_in=incoming,
+        message=(
+            f"{len(outgoing)} outgoing / {len(incoming)} incoming transfer(s); "
+            f"forecaster={forecaster.backend}"
+        ),
+    )
+
+
+@app.post("/api/v1/coordinate", response_model=CoordinationResult, tags=["cloud"])
+def force_coordinate(_: None = Depends(require_api_key)):
+    """Force a coordination round now (useful for a live demo button)."""
+    metrics = state.all_metrics()
+    if not metrics:
+        raise HTTPException(status_code=409, detail="No store has reported yet")
+    result = coordinator.coordinate(metrics, sim_day=state.sim_day)
+    state.register_result(result)
+    return result
+
+
+@app.get("/api/v1/inventory", tags=["dashboard"])
+def get_inventory():
+    """Current inventory per store and product."""
+    return [
+        {
+            "store_id": m.store_id,
+            "store_name": m.store_name,
+            "product_id": m.product_id,
+            "product_name": m.product_name,
+            "on_hand": m.on_hand,
+            "in_transit": m.in_transit,
+            "days_of_cover": m.days_of_cover,
+            "status": m.status.value,
+        }
+        for m in state.all_metrics()
+    ]
+
+
+@app.get("/api/v1/metrics", response_model=List[ProductMetrics], tags=["dashboard"])
+def get_metrics():
+    return state.all_metrics()
+
+
+@app.get("/api/v1/forecasts", tags=["dashboard"])
+def get_forecasts(store_id: Optional[str] = None, product_id: Optional[str] = None):
+    """Forecast curves, optionally filtered, with real dates attached."""
+    out = []
+    for m in state.all_metrics():
+        if store_id and m.store_id != store_id:
+            continue
+        if product_id and m.product_id != product_id:
+            continue
+        update = state.latest_state.get(m.store_id)
+        base = update.as_of_date if update else cfg.history_end_date
+        out.append(
+            {
+                "store_id": m.store_id,
+                "product_id": m.product_id,
+                "product_name": m.product_name,
+                "dates": [str(base + timedelta(days=i + 1)) for i in range(len(m.forecast_daily))],
+                "forecast": m.forecast_daily,
+                "total": m.forecast_horizon_total,
+            }
+        )
+    return out
+
+
+@app.get("/api/v1/alerts", response_model=List[Alert], tags=["dashboard"])
+def get_alerts():
+    return state.current_alerts()
+
+
+@app.get("/api/v1/recommendations", response_model=List[TransferRecommendation], tags=["dashboard"])
+def get_recommendations():
+    """Transfers from the most recent coordination round."""
+    return state.last_result.transfers if state.last_result else []
+
+
+@app.get("/api/v1/transfers", response_model=List[TransferRecommendation], tags=["dashboard"])
+def get_transfer_log(limit: int = 50):
+    """Full transfer history, newest first."""
+    return state.recent_transfers(limit)
+
+
+@app.post("/api/v1/transfers/{transfer_id}/received", tags=["edge"])
+def mark_received(transfer_id: str, _: None = Depends(require_api_key)):
+    if not state.mark_received(transfer_id):
+        raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+    return {"transfer_id": transfer_id, "status": "RECEIVED"}
+
+
+@app.get("/api/v1/rejected", tags=["dashboard"])
+def get_rejected():
+    """Transfers the coordinator considered but did not recommend, and why."""
+    return state.last_result.rejected if state.last_result else []
+
+
+@app.get("/api/v1/snapshot", response_model=Snapshot, tags=["dashboard"])
+def get_snapshot():
+    """Everything the dashboard needs, in one request."""
+    return Snapshot(
+        sim_day=state.sim_day,
+        stores_reporting=state.stores_reporting(),
+        forecaster=forecaster.describe(),
+        metrics=state.all_metrics(),
+        transfers=state.last_result.transfers if state.last_result else [],
+        alerts=state.current_alerts(),
+        kpis=state.kpis(),
+        transfer_log=state.recent_transfers(25),
+    )
+
+
+@app.post("/api/v1/reset", tags=["cloud"])
+def reset(_: None = Depends(require_api_key)):
+    """Wipe cloud state - handy between demo runs."""
+    state.reset()
+    return {"status": "reset"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host=cfg.cloud.host, port=cfg.cloud.port)

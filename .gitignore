@@ -1,0 +1,27 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+venv/
+logs_*.txt
+
+# Generated data and reports - recreate with:
+#   python -m simulation.generate_data
+#   python -m simulation.run_simulation
+data/*.csv
+reports/*.png
+reports/*.csv
+
+# Keep the trained model: the deployed cloud service needs it (README section 8).
+!ml_models/artifacts/forecaster.joblib
+!ml_models/artifacts/forecaster_meta.json
+
+# real-data artifacts (regenerate with simulation.adapt_dataset)
+data/real_sales_history.csv
+ml_models/artifacts/forecaster_real*
+data/external_sample.csv
+
+# Kaggle dataset - download it yourself, do not commit (Kaggle competition rules)
+data/kaggle/
+data/kaggle_sales.csv
+ml_models/artifacts/forecaster_kaggle*

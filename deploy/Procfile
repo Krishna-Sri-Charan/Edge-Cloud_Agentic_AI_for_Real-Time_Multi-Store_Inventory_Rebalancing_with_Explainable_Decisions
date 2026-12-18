@@ -1,0 +1,4 @@
+# Railway / Heroku style process definition.
+# Railway: it is picked up automatically from the repo root, so either move this
+# file up one level or set the start command in the dashboard to the line below.
+web: uvicorn cloud_service.main:app --host 0.0.0.0 --port $PORT

@@ -1,0 +1,22 @@
+# Dependencies for the CLOUD SERVICE ONLY.
+#
+# The root requirements.txt also installs Streamlit, Matplotlib and the training
+# stack, which the deployed API never imports. A free-tier build has limited time
+# and memory, so installing only what the service uses makes deployment faster and
+# less likely to fail.
+#
+# scikit-learn is required even though we never train in the cloud: LightGBM's
+# LGBMRegressor is its scikit-learn wrapper, so unpickling the saved model imports
+# sklearn. Dropping it produces a confusing ImportError at model load, not at build.
+
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.6
+numpy>=1.26
+pandas>=2.1
+pyyaml>=6.0
+joblib>=1.3
+scikit-learn>=1.4
+lightgbm>=4.3
+scipy>=1.11
+python-dotenv>=1.0

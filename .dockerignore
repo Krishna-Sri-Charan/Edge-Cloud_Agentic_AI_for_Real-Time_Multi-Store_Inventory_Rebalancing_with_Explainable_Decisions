@@ -1,0 +1,13 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.git/
+.env
+reports/
+data/*.csv
+logs_*.txt
+docs/
+dashboard/
+edge_service/
+scripts/

@@ -1,0 +1,23 @@
+# Render.com blueprint. Commit this file, then in Render choose
+# "New +" -> "Blueprint" and point it at your repository.
+#
+# The free plan sleeps after ~15 minutes of inactivity; the first request after a
+# nap takes around 30 seconds. The edge service already tolerates this - it logs
+# "cloud unreachable", keeps trading locally, and retries on the next tick.
+
+services:
+  - type: web
+    name: inventory-rebalancing-cloud
+    runtime: python
+    plan: free
+    region: singapore          # pick the region closest to you
+    buildCommand: pip install -r deploy/requirements-cloud.txt
+    startCommand: uvicorn cloud_service.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: CONFIG_PATH
+        value: configs/config.yaml
+      - key: API_KEY
+        sync: false            # set this yourself in the Render dashboard

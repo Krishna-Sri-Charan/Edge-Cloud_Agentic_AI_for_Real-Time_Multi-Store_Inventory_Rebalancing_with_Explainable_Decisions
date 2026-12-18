@@ -1,0 +1,71 @@
+{
+  "backend": "lightgbm",
+  "trained_rows": 6525,
+  "validation_rows": 945,
+  "validation_split_date": "2025-06-08",
+  "metrics": {
+    "model": {
+      "mae": 5.3271591478559355,
+      "rmse": 8.19471231778513,
+      "smape": 35.455312322227066
+    },
+    "naive_yesterday": {
+      "mae": 7.128042328042328,
+      "rmse": 11.082280054976557,
+      "smape": 47.02097536213139
+    },
+    "naive_last_week": {
+      "mae": 6.723809523809524,
+      "rmse": 10.556975677235192,
+      "smape": 45.16196347202715
+    },
+    "moving_average_7": {
+      "mae": 5.5470899470899475,
+      "rmse": 8.370927832841284,
+      "smape": 37.51881554674614
+    }
+  },
+  "improvement_over_ma7_pct": 3.96,
+  "feature_importance": {
+    "lag_1": 0.0281,
+    "lag_2": 0.0298,
+    "lag_3": 0.0248,
+    "lag_4": 0.0254,
+    "lag_5": 0.0303,
+    "lag_6": 0.0314,
+    "lag_7": 0.0368,
+    "lag_14": 0.0565,
+    "roll_mean_7": 0.0811,
+    "roll_mean_14": 0.4385,
+    "roll_std_7": 0.0415,
+    "roll_max_7": 0.0183,
+    "dow": 0.0778,
+    "is_weekend": 0.0046,
+    "day_of_month": 0.0308,
+    "month": 0.004,
+    "week_of_year": 0.0165,
+    "store_idx": 0.0052,
+    "product_idx": 0.0184
+  },
+  "feature_columns": [
+    "lag_1",
+    "lag_2",
+    "lag_3",
+    "lag_4",
+    "lag_5",
+    "lag_6",
+    "lag_7",
+    "lag_14",
+    "roll_mean_7",
+    "roll_mean_14",
+    "roll_std_7",
+    "roll_max_7",
+    "dow",
+    "is_weekend",
+    "day_of_month",
+    "month",
+    "week_of_year",
+    "store_idx",
+    "product_idx"
+  ]
+}

@@ -1,0 +1,249 @@
+"""
+Configuration loading.
+
+Everything in this project is driven by ONE yaml file (configs/config.yaml).
+This module turns that file into typed Python objects so the rest of the code
+never has to do dictionary look-ups like cfg["policy"]["min_days_of_cover"].
+
+Beginner note
+-------------
+`@dataclass` gives you a small class with automatic __init__ / __repr__.
+We use it here as a "typed dictionary": it documents exactly which settings
+exist, and your editor can autocomplete them.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+# Repository root = the folder that contains configs/, edge_service/, ...
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = ROOT_DIR / "configs" / "config.yaml"
+DATA_DIR = ROOT_DIR / "data"
+ARTIFACT_DIR = ROOT_DIR / "ml_models" / "artifacts"
+REPORT_DIR = ROOT_DIR / "reports"
+
+
+# --------------------------------------------------------------------------- #
+# Small typed sections
+# --------------------------------------------------------------------------- #
+@dataclass
+class StoreConfig:
+    id: str
+    name: str
+    demand_factor: float
+    initial_cover_days: float
+
+
+@dataclass
+class ProductConfig:
+    id: str
+    name: str
+    category: str
+    base_demand: float
+    unit_cost: float
+
+
+@dataclass
+class DemandEvent:
+    """A scripted demand shock used to create a visible shortage in the demo."""
+    name: str
+    store_id: str
+    product_ids: List[str]
+    start_day: int
+    end_day: int
+    multiplier: float
+
+
+@dataclass
+class DemandConfig:
+    weekly_pattern: List[float]
+    trend_per_day: float
+    noise_cv: float
+    spike_probability: float
+    spike_multiplier_min: float
+    spike_multiplier_max: float
+
+
+@dataclass
+class SimulationConfig:
+    seed: int
+    start_date: date
+    history_days: int
+    horizon_days: int
+    demand: DemandConfig
+    events: List[DemandEvent] = field(default_factory=list)
+
+
+@dataclass
+class ForecastingConfig:
+    decensor_enabled: bool = True
+    decensor_uplift: float = 1.15
+    decensor_window: int = 28
+
+
+@dataclass
+class PolicyConfig:
+    forecast_horizon_days: int
+    min_days_of_cover: float
+    target_days_of_cover: float
+    excess_days_of_cover: float
+    donor_keep_days_of_cover: float
+    service_level_z: float
+    min_transfer_qty: int
+    max_transfer_qty: int
+    transfer_lead_time_days: int
+
+
+@dataclass
+class CostConfig:
+    holding_cost_per_unit_per_day: float
+    stockout_penalty_per_unit: float
+    transfer_fixed_cost: float
+    transfer_cost_per_unit: float
+
+
+@dataclass
+class SupplierConfig:
+    enabled: bool
+    review_period_days: int
+    lead_time_days: int
+    order_up_to_days: int
+
+
+@dataclass
+class EdgeConfig:
+    tick_seconds: float
+    days_per_tick: int
+    recent_sales_window: int
+
+
+@dataclass
+class CloudConfig:
+    host: str
+    port: int
+    base_url: str
+    coordinate_on_every_update: bool
+
+
+# --------------------------------------------------------------------------- #
+# Top level config object
+# --------------------------------------------------------------------------- #
+@dataclass
+class AppConfig:
+    meta: Dict[str, Any]
+    simulation: SimulationConfig
+    stores: List[StoreConfig]
+    products: List[ProductConfig]
+    policy: PolicyConfig
+    forecasting: ForecastingConfig
+    costs: CostConfig
+    supplier: SupplierConfig
+    edge: EdgeConfig
+    cloud: CloudConfig
+    dashboard: Dict[str, Any]
+
+    # -- convenience look-ups -------------------------------------------------
+    @property
+    def store_ids(self) -> List[str]:
+        return [s.id for s in self.stores]
+
+    @property
+    def product_ids(self) -> List[str]:
+        return [p.id for p in self.products]
+
+    def store(self, store_id: str) -> StoreConfig:
+        for s in self.stores:
+            if s.id == store_id:
+                return s
+        raise KeyError(f"Unknown store_id '{store_id}'. Known: {self.store_ids}")
+
+    def product(self, product_id: str) -> ProductConfig:
+        for p in self.products:
+            if p.id == product_id:
+                return p
+        raise KeyError(f"Unknown product_id '{product_id}'. Known: {self.product_ids}")
+
+    @property
+    def history_end_date(self) -> date:
+        """Last date covered by the generated history file."""
+        from datetime import timedelta
+        return self.simulation.start_date + timedelta(days=self.simulation.history_days - 1)
+
+
+def _as_date(value: Any) -> date:
+    if isinstance(value, date):
+        return value
+    return datetime.strptime(str(value), "%Y-%m-%d").date()
+
+
+def load_config(path: Optional[str | Path] = None) -> AppConfig:
+    """Read the YAML config file and return a typed AppConfig."""
+    if path is None:
+        path = os.getenv("CONFIG_PATH", str(DEFAULT_CONFIG_PATH))
+    path = Path(path)
+    if not path.is_absolute():
+        path = ROOT_DIR / path
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+
+    sim_raw = raw["simulation"]
+    simulation = SimulationConfig(
+        seed=int(sim_raw["seed"]),
+        start_date=_as_date(sim_raw["start_date"]),
+        history_days=int(sim_raw["history_days"]),
+        horizon_days=int(sim_raw["horizon_days"]),
+        demand=DemandConfig(**sim_raw["demand"]),
+        events=[DemandEvent(**e) for e in sim_raw.get("events", [])],
+    )
+
+    return AppConfig(
+        meta=raw.get("meta", {}),
+        simulation=simulation,
+        stores=[StoreConfig(**s) for s in raw["stores"]],
+        products=[ProductConfig(**p) for p in raw["products"]],
+        policy=PolicyConfig(**raw["policy"]),
+        forecasting=ForecastingConfig(**raw.get("forecasting", {})),
+        costs=CostConfig(**raw["costs"]),
+        supplier=SupplierConfig(**raw["supplier"]),
+        edge=EdgeConfig(**raw["edge"]),
+        cloud=CloudConfig(**raw["cloud"]),
+        dashboard=raw.get("dashboard", {"refresh_seconds": 5}),
+    )
+
+
+def load_dotenv_if_present() -> None:
+    """Load key=value pairs from a .env file into os.environ (optional dependency)."""
+    env_path = ROOT_DIR / ".env"
+    if not env_path.exists():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
+        load_dotenv(env_path)
+    except ImportError:  # tiny fallback so python-dotenv stays optional
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+def cloud_base_url(cfg: AppConfig) -> str:
+    """CLOUD_URL from the environment wins over the value in the YAML file."""
+    load_dotenv_if_present()
+    return os.getenv("CLOUD_URL", cfg.cloud.base_url).rstrip("/")
+
+
+def api_key() -> str:
+    load_dotenv_if_present()
+    return os.getenv("API_KEY", "").strip()

@@ -1,0 +1,78 @@
+# Project status and requirement traceability
+
+Single source of truth for "what is actually done". Statuses are **IMPLEMENTED**,
+**PARTIAL**, **MISSING** or **UNVERIFIED**. A row may only become IMPLEMENTED with
+evidence (a command and its result). Baseline below was set by the architect's audit;
+the first `/audit` run in Antigravity must independently confirm or correct every row.
+
+## A. Original specification
+
+| ID | Requirement | Status | Evidence / gap |
+|---|---|---|---|
+| FR1.1 | At least 3 stores, 10–20 products | IMPLEMENTED | 3 stores, 15 products in `configs/config.yaml` |
+| FR1.2 | Seasonality, spikes, per-store/product baselines | IMPLEMENTED | `simulation/demand_model.py`; weekday pattern verified in `generate_data` output |
+| FR1.3 | Inventory per store and product | IMPLEMENTED | `edge_service/local_state.py` |
+| FR1.4 | API to push new sales events edge → cloud | PARTIAL | Sales travel inside `POST /api/v1/state` (`recent_sales`); no discrete sales-event endpoint. Decision D2 |
+| FR1.5 | API to fetch inventory and recommendations | IMPLEMENTED | `/api/v1/inventory`, `/recommendations`, `/snapshot` |
+| FR2.1 | Gradient-boosted forecaster | IMPLEMENTED | LightGBM, MAE 5.327 vs 5.547 moving average |
+| FR2.2 | Features incl. store/product one-hot or embeddings | PARTIAL | 19 features, but store/product indices enter as numbers; `CATEGORICAL_COLUMNS` declared, never used. Decision D5 |
+| FR2.3 | Training script | IMPLEMENTED | `ml_models/train_forecaster.py` |
+| FR2.4 | Inference endpoint: takes recent sales, returns forecasts | **MISSING** | Only `GET /api/v1/forecasts`, which reads stored metrics; no POST endpoint accepting sales |
+| FR3.1 | Store Agent per store | PARTIAL | Exists, but runs in the cloud service, not at the edge. Decision D1 |
+| FR3.2 | Days of cover, shortage flag, excess flag | IMPLEMENTED | `agents/store_agent.py` |
+| FR3.3 | Store Agent sends compact summary to coordinator | PARTIAL | Edge sends raw state; the cloud computes the summary |
+| FR3.4 | Coordinator matches donors and receivers | IMPLEMENTED | `agents/coordinator_agent.py` (greedy and LP) |
+| FR3.5 | Quantities from stock, horizon demand, safety stock, cost | IMPLEMENTED | Cost-benefit gate; verified in evaluation |
+| FR3.6 | Output with from/to/product/qty/reason codes | IMPLEMENTED | `TransferRecommendation` |
+| FR4.1 | Human-readable explanations per transfer | IMPLEMENTED | `agents/explainer.py` |
+| FR4.2 | Model feature importance | PARTIAL | Global gain importance only; no per-prediction attribution. Acceptable under "and/or" |
+| FR5.1 | Edge service as separate Python process | IMPLEMENTED | `edge_service/main.py` |
+| FR5.2 | Edge applies received transfers to local inventory | IMPLEMENTED | `EdgeNode.apply_transfers` |
+| FR5.3 | Cloud hosted on a free-tier platform | **MISSING** | Never deployed; all runs on 127.0.0.1. Dockerfile and render.yaml never built or run |
+| FR5.4 | Configurable cloud URL | IMPLEMENTED | `CLOUD_URL` in `.env` |
+| FR6.1 | Dashboard: inventory, forecast, alerts, transfers, explanations | IMPLEMENTED | Streamlit; verified running on the user's Windows machine |
+| FR6.2 | Auto-refresh | IMPLEMENTED | Sidebar toggle |
+| FR7.1 | Baseline vs proposed evaluation with metrics and plots | IMPLEMENTED | `run_simulation.py`; results reproduced on Linux and Windows |
+| FR7.2 | Robustness / ablation | IMPLEMENTED | `run_experiments.py`, `run_ablation.py`, `run_matcher_comparison.py` |
+| NFR1 | Python 3.10+, CPU only | IMPLEMENTED | Run on 3.12 and 3.13 |
+| NFR2 | Folder structure, README, requirements, `.env.example`, sample configs | IMPLEMENTED | Present |
+| DEL1 | Dashboard screenshots | MISSING | Description exists in `docs/demo_script.md`; no screenshots |
+| DEL2 | Related-work notes (InvAgent etc.) | IMPLEMENTED | `docs/related_work.md`; four citations checked against arXiv |
+
+## B. Quality gaps found by the architect's audit
+
+| ID | Severity | Finding | Evidence |
+|---|---|---|---|
+| Q1 | High | Unknown `product_id` in `POST /api/v1/state` returns HTTP 500 | Reproduced: P99 → 500 |
+| Q2 | High | No upper or lower bounds on `sim_day`; `1,000,000,000` and `-3` accepted | Reproduced: both HTTP 200 |
+| Q3 | Medium | Negative sales values, duplicate product lines, empty `products`, and 50,000-element `recent_sales` all accepted | Reproduced: all HTTP 200 |
+| Q4 | Medium | CORS allows every origin (`*`) | Preflight returned `allow-origin: *` |
+| Q5 | Medium | `/reset` and `/coordinate` unauthenticated whenever `API_KEY` is unset | Reproduced: `/reset` → 200 |
+| Q6 | Medium | No automated test framework; `smoke_test.py` is a script. No API tests, no CI, no linter | No `tests/`, `.github/`, `pyproject.toml` |
+| Q7 | Medium | Dependencies unpinned (`>=` only), no lockfile | Already caused one failure (pandas 3.0 dtype change) |
+| Q8 | Medium | State is in memory; restart loses transfer history and risks re-delivering transfers | `StateStore` |
+| Q9 | Low | `datetime.utcnow` deprecated (6 uses) | `common/schemas.py`, `cloud_service/*` |
+| Q10 | Low | `print()` used instead of `logging` in services | grep |
+| Q11 | Low | Live edge cannot run on real data; only the offline `Scenario` can | `edge_service/main.py` builds `DemandModel` only |
+| Q13 | High | Edge ledger is in memory: restarting an edge process resets on-hand stock to the opening level and the day counter to 0 | `LocalInventory.__init__` sets `sim_day = 0` and `initial_stock()`; no persistence code in `edge_service/` |
+| Q12 | Info | Docker build, Render deploy and `run_local_demo.sh` never executed | No Docker in the audit sandbox |
+
+## C. Phase progress
+
+| Phase | Title | Tier | Status |
+|---|---|---|---|
+| 0 | Baseline and guardrails | 1 | not started |
+| 1 | Test foundation, CI, dependency pinning | 1 | not started |
+| 2 | Correctness and input validation | 1 | not started |
+| 3 | Specification gap closure (forecast endpoint) | 1 | not started |
+| 4 | Early provisional deployment | 1 | not started |
+| 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | not started |
+| 6 | Security | 2 | not started |
+| 7 | Edge resilience, durable edge ledger, architecture alignment | 2 | not started |
+| 8 | Human approval workflow (if D4 = yes) | 2 | not started |
+| 9 | Observability and dashboard completion | 2 | not started |
+| 10 | Final deployment and hardening verification | 1 | not started |
+| 11 | Model experiment, re-baseline, documentation, final QA | 1 | not started |
+
+Tier 1 = needed to satisfy the original specification and the project title.
+Tier 2 = production hardening beyond the original specification.
