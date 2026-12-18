@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import threading
 from collections import defaultdict
-from datetime import datetime
 from typing import Dict, List, Optional
 
 from common.schemas import (
@@ -25,6 +24,7 @@ from common.schemas import (
     ProductMetrics,
     StoreStateUpdate,
     TransferRecommendation,
+    utc_now,
 )
 
 
@@ -43,7 +43,7 @@ class StateStore:
 
         self.last_coordinated_day: int = -1
         self.sim_day: int = 0
-        self.started_at = datetime.utcnow()
+        self.started_at = utc_now()
 
         # running totals reported by the edges
         self.total_units_lost: int = 0

@@ -1,4 +1,4 @@
-"""Strict xfail regression tests documenting known defects Q1-Q5 in docs/STATUS.md."""
+"""Regression tests for resolved defects (Q1-Q3) and remaining xfails (Q4-Q5)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import common.config as common_config
 from common.schemas import ProductState
 
 
-@pytest.mark.xfail(strict=True, reason="Q1: unknown product_id in POST /api/v1/state returns HTTP 500")
 def test_q1_unknown_product_id_returns_422(
     make_state_payload: Callable[..., dict], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -24,68 +23,64 @@ def test_q1_unknown_product_id_returns_422(
         resp = tc.post("/api/v1/state", json=payload)
     cloud_main.state.reset()
     assert resp.status_code == 422
+    assert "P99" in str(resp.json()["detail"])
 
 
-@pytest.mark.xfail(strict=True, reason="Q2: negative sim_day is accepted with HTTP 200")
 def test_q2_negative_sim_day_rejected(
     client: TestClient, make_state_payload: Callable[..., dict]
 ) -> None:
-    resp = client.post("/api/v1/state", json=make_state_payload("S1", sim_day=-3))
+    payload = make_state_payload("S1", sim_day=1)
+    payload["sim_day"] = -3
+    resp = client.post("/api/v1/state", json=payload)
     assert resp.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason="Q2: absurdly large sim_day is accepted with HTTP 200")
 def test_q2_huge_sim_day_rejected(
     client: TestClient, make_state_payload: Callable[..., dict]
 ) -> None:
-    resp = client.post("/api/v1/state", json=make_state_payload("S1", sim_day=1_000_000_000))
+    payload = make_state_payload("S1", sim_day=1)
+    payload["sim_day"] = 1_000_000_000
+    resp = client.post("/api/v1/state", json=payload)
     assert resp.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason="Q3: negative recent_sales values are accepted with HTTP 200")
 def test_q3_negative_recent_sales_rejected(
     client: TestClient, make_state_payload: Callable[..., dict]
 ) -> None:
-    payload = make_state_payload(
-        "S1",
-        products=[ProductState(product_id="P01", on_hand=10, recent_sales=[-5.0, 10.0])],
-    )
+    payload = make_state_payload("S1")
+    payload["products"] = [{"product_id": "P01", "on_hand": 10, "recent_sales": [-5.0, 10.0]}]
     resp = client.post("/api/v1/state", json=payload)
     assert resp.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason="Q3: duplicate product lines are accepted with HTTP 200")
 def test_q3_duplicate_product_lines_rejected(
     client: TestClient, make_state_payload: Callable[..., dict]
 ) -> None:
-    payload = make_state_payload(
-        "S1",
-        products=[
-            ProductState(product_id="P01", on_hand=10, recent_sales=[5.0]),
-            ProductState(product_id="P01", on_hand=20, recent_sales=[5.0]),
-        ],
-    )
+    payload = make_state_payload("S1")
+    payload["products"] = [
+        {"product_id": "P01", "on_hand": 10, "recent_sales": [5.0]},
+        {"product_id": "P01", "on_hand": 20, "recent_sales": [5.0]},
+    ]
     resp = client.post("/api/v1/state", json=payload)
     assert resp.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason="Q3: empty products list is accepted with HTTP 200")
 def test_q3_empty_products_rejected(
     client: TestClient, make_state_payload: Callable[..., dict]
 ) -> None:
-    payload = make_state_payload("S1", products=[])
+    payload = make_state_payload("S1")
+    payload["products"] = []
     resp = client.post("/api/v1/state", json=payload)
     assert resp.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason="Q3: 50,000-element recent_sales list is accepted with HTTP 200")
 def test_q3_oversized_recent_sales_rejected(
     client: TestClient, make_state_payload: Callable[..., dict]
 ) -> None:
-    payload = make_state_payload(
-        "S1",
-        products=[ProductState(product_id="P01", on_hand=10, recent_sales=[1.0] * 50_000)],
-    )
+    payload = make_state_payload("S1")
+    payload["products"] = [
+        {"product_id": "P01", "on_hand": 10, "recent_sales": [1.0] * 50_000}
+    ]
     resp = client.post("/api/v1/state", json=payload)
     assert resp.status_code == 422
 

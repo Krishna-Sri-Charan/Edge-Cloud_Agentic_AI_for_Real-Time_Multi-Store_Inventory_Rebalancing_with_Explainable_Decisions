@@ -130,6 +130,7 @@ class CloudConfig:
     port: int
     base_url: str
     coordinate_on_every_update: bool
+    max_sim_day: int = 3650
 
 
 # --------------------------------------------------------------------------- #
