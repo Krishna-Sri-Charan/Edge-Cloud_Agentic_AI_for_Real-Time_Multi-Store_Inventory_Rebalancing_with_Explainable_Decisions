@@ -99,6 +99,7 @@ class StoreAgent:
         forecast: Optional[Sequence[float]] = None,
     ) -> ProductMetrics:
         """Turn one raw ProductState into a full ProductMetrics summary."""
+        product_name = self.cfg.product(state.product_id).name
         p = self.policy
         horizon = p.forecast_horizon_days
 
@@ -161,8 +162,6 @@ class StoreAgent:
             status = StockStatus.LOW
         else:
             status = StockStatus.HEALTHY
-
-        product_name = self.cfg.product(state.product_id).name
 
         return ProductMetrics(
             store_id=self.store_id,

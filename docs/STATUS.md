@@ -43,15 +43,15 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 
 | ID | Severity | Finding | Evidence |
 |---|---|---|---|
-| Q1 | High | Unknown `product_id` in `POST /api/v1/state` returns HTTP 500 | Reproduced: P99 → 500 |
-| Q2 | High | No upper or lower bounds on `sim_day`; `1,000,000,000` and `-3` accepted | Reproduced: both HTTP 200 |
-| Q3 | Medium | Negative sales values, duplicate product lines, empty `products`, and 50,000-element `recent_sales` all accepted | Reproduced: all HTTP 200 |
+| Q1 | High | **Resolved (Phase 2):** Unknown `product_id` in `POST /api/v1/state` (and `evaluate_store`) returns HTTP 422 naming the unknown IDs before mutating `StateStore`; `StoreAgent.evaluate_product` validates `product_id` before forecasting | `cloud_service/main.py`, `agents/store_agent.py`, `tests/test_known_defects.py`, `tests/test_validation.py` |
+| Q2 | High | **Resolved (Phase 2):** `sim_day >= 0` enforced in `StoreStateUpdate` and `sim_day <= cloud.max_sim_day` (default `3650`, configurable in `configs/config.yaml`) enforced in `cloud_service/main.py`. Decreasing `sim_day` behavior intentionally left unchanged pending human approval of design proposal | `common/schemas.py`, `common/config.py`, `configs/config.yaml`, `cloud_service/main.py`, `tests/test_validation.py` |
+| Q3 | Medium | **Resolved (Phase 2):** `recent_sales` values must be finite and `>= 0` (including custom `RequestValidationError` handler sanitizing `NaN`/`Infinity` so HTTP 422 never 500s), length capped at `MAX_RECENT_SALES_LENGTH = 365`, `products` non-empty, and `product_id`s unique within a payload | `common/schemas.py`, `cloud_service/main.py`, `tests/test_known_defects.py`, `tests/test_validation.py` |
 | Q4 | Medium | CORS allows every origin (`*`) | Preflight returned `allow-origin: *` |
 | Q5 | Medium | `/reset` and `/coordinate` unauthenticated whenever `API_KEY` is unset | Reproduced: `/reset` → 200 |
 | Q6 | Medium | **Resolved (Phase 1):** Automated pytest suite (`40 passed, 10 xfailed`), FastAPI API tests, slow golden regression test, Ruff lint-only config, and multi-OS CI workflow added | `tests/`, `pyproject.toml`, `.github/workflows/ci.yml` |
 | Q7 | Medium | **Resolved (Phase 1):** Dependencies pinned in `requirements.lock` (65 packages, Python 3.11 & 3.12 compatible); ranges preserved in `requirements.txt` and `deploy/requirements-cloud.txt` | `requirements.lock` (`pip check` passes) |
 | Q8 | Medium | State is in memory; restart loses transfer history and risks re-delivering transfers | `StateStore` |
-| Q9 | Low | `datetime.utcnow` deprecated (6 uses) | `common/schemas.py`, `cloud_service/*` |
+| Q9 | Low | **Resolved (Phase 2):** Replaced all 6 `datetime.utcnow()` calls with shared timezone-aware `utc_now()` (`datetime.now(timezone.utc)`); verified `/health` uptime subtraction and default timestamps are all UTC-aware with zero `utcnow` deprecation warnings | `common/schemas.py`, `cloud_service/state_store.py`, `cloud_service/main.py`, `tests/test_validation.py` |
 | Q10 | Low | `print()` used instead of `logging` in services | grep |
 | Q11 | Low | Live edge cannot run on real data; only the offline `Scenario` can | `edge_service/main.py` builds `DemandModel` only |
 | Q13 | High | Edge ledger is in memory: restarting an edge process resets on-hand stock to the opening level and the day counter to 0 | `LocalInventory.__init__` sets `sim_day = 0` and `initial_stock()`; no persistence code in `edge_service/` |
@@ -63,7 +63,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 |---|---|---|---|
 | 0 | Baseline and guardrails | 1 | done (`docs/baseline_pip_freeze.txt`, `/audit`) |
 | 1 | Test foundation, CI, dependency pinning | 1 | done (`40 passed, 10 xfailed`; `33 passed, 0 failed`; `ruff check .` passed) |
-| 2 | Correctness and input validation | 1 | not started |
+| 2 | Correctness and input validation | 1 | done — awaiting decreasing-`sim_day` approval (`62 passed, 3 xfailed` non-slow + golden test exact match; `33 passed, 0 failed`; `ruff check .` passed) |
 | 3 | Specification gap closure (forecast endpoint) | 1 | not started |
 | 4 | Early provisional deployment | 1 | not started |
 | 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | not started |

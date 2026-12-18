@@ -150,6 +150,7 @@ cloud:
   port: 8000
   base_url: "http://127.0.0.1:8000"
   coordinate_on_every_update: true
+  max_sim_day: 3650             # 10 simulated years; rejects bogus/timestamp values
 
 dashboard:
   refresh_seconds: 5

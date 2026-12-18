@@ -21,11 +21,15 @@ the viva, it is the quickest way to show the API surface.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import math
+from datetime import timedelta
 from typing import List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from agents.coordinator_agent import CoordinatorAgent
 from agents.explainer import Explainer
@@ -39,6 +43,7 @@ from common.schemas import (
     StateUpdateResponse,
     StoreStateUpdate,
     TransferRecommendation,
+    utc_now,
 )
 from cloud_service.state_store import StateStore
 from ml_models.forecaster import DemandForecaster
@@ -75,6 +80,28 @@ app.add_middleware(
 )
 
 
+def _sanitize_non_finite(value):
+    """Replace NaN/Infinity floats with strings so 422 JSON responses never 500."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_non_finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_non_finite(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_non_finite(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Return HTTP 422 cleanly even when rejected input contains NaN/Infinity."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(_sanitize_non_finite(exc.errors()))},
+    )
+
+
 def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
     """No-op when API_KEY is empty (the default for a local demo)."""
     expected = api_key()
@@ -85,14 +112,34 @@ def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
 # --------------------------------------------------------------------------- #
 # Core logic
 # --------------------------------------------------------------------------- #
-def evaluate_store(update: StoreStateUpdate) -> List[ProductMetrics]:
-    """Run this store's Store Agent over the state it just reported."""
-    agent = store_agents.get(update.store_id)
-    if agent is None:
+def validate_store_update(update: StoreStateUpdate) -> None:
+    """Validate store ID, sim_day bounds, and product IDs before mutating state."""
+    if update.store_id not in store_agents:
         raise HTTPException(
             status_code=400,
             detail=f"Unknown store '{update.store_id}'. Configured: {cfg.store_ids}",
         )
+    if update.sim_day > cfg.cloud.max_sim_day:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"sim_day {update.sim_day} exceeds configured maximum "
+                f"{cfg.cloud.max_sim_day}"
+            ),
+        )
+    known_products = set(cfg.product_ids)
+    unknown_products = sorted({p.product_id for p in update.products if p.product_id not in known_products})
+    if unknown_products:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown product_id(s): {unknown_products}. Configured: {cfg.product_ids}",
+        )
+
+
+def evaluate_store(update: StoreStateUpdate) -> List[ProductMetrics]:
+    """Run this store's Store Agent over the state it just reported."""
+    validate_store_update(update)
+    agent = store_agents[update.store_id]
     return agent.evaluate_all(update.products, update.as_of_date)
 
 
@@ -134,7 +181,7 @@ def root():
 def health():
     return {
         "status": "ok",
-        "uptime_seconds": round((datetime.utcnow() - state.started_at).total_seconds(), 1),
+        "uptime_seconds": round((utc_now() - state.started_at).total_seconds(), 1),
         "sim_day": state.sim_day,
         "stores_reporting": state.stores_reporting(),
         "forecaster_trained": forecaster.is_trained,
@@ -163,6 +210,7 @@ def post_state(update: StoreStateUpdate, _: None = Depends(require_api_key)):
     this store's metrics and any transfers it must ship out or expect to
     receive. One round trip per tick keeps the protocol simple.
     """
+    validate_store_update(update)
     state.record_state(update)
     metrics = evaluate_store(update)
     state.record_metrics(update.store_id, metrics)
