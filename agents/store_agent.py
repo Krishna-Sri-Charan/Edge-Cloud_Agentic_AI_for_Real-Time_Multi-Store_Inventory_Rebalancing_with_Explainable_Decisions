@@ -91,6 +91,46 @@ class StoreAgent:
             return RiskLevel.MEDIUM
         return RiskLevel.LOW
 
+    def _correct_sales(
+        self,
+        recent_sales: Sequence[float],
+        as_of: date,
+        censored_days: Optional[Sequence[bool]] = None,
+    ) -> List[float]:
+        """Apply censored-demand correction when enabled and flags are provided."""
+        observed_sales = list(recent_sales)
+        if self.fc_cfg.decensor_enabled and censored_days:
+            return decensor_sales(
+                observed_sales,
+                censored_days,
+                uplift=self.fc_cfg.decensor_uplift,
+                window=self.fc_cfg.decensor_window,
+                weekday_of_last=as_of.weekday(),
+            )
+        return observed_sales
+
+    def forecast_sales(
+        self,
+        product_id: str,
+        recent_sales: Sequence[float],
+        as_of: date,
+        horizon: Optional[int] = None,
+        censored_days: Optional[Sequence[bool]] = None,
+    ) -> tuple[List[float], List[float]]:
+        """
+        Decensor (when enabled) and forecast `horizon` days of demand.
+
+        Returns `(forecast, corrected_sales)`. Shared by the Store Agent's
+        evaluation flow and POST /api/v1/forecast so both return identical output.
+        """
+        self.cfg.product(product_id)
+        corrected_sales = self._correct_sales(recent_sales, as_of, censored_days)
+        target_horizon = self.policy.forecast_horizon_days if horizon is None else horizon
+        forecast = self.forecaster.forecast(
+            self.store_id, product_id, corrected_sales, as_of, target_horizon
+        )
+        return [float(x) for x in forecast], corrected_sales
+
     # ------------------------------------------------------------------ main
     def evaluate_product(
         self,
@@ -107,26 +147,21 @@ class StoreAgent:
         # recorded sales, not demand; feeding those raw into the model makes it
         # forecast a fall exactly where demand actually rose.
         observed_sales = list(state.recent_sales)
-        if self.fc_cfg.decensor_enabled and state.censored_days:
-            corrected_sales = decensor_sales(
-                observed_sales,
-                state.censored_days,
-                uplift=self.fc_cfg.decensor_uplift,
-                window=self.fc_cfg.decensor_window,
-                weekday_of_last=as_of.weekday(),
+        if forecast is None:
+            forecast, corrected_sales = self.forecast_sales(
+                product_id=state.product_id,
+                recent_sales=observed_sales,
+                as_of=as_of,
+                horizon=horizon,
+                censored_days=state.censored_days,
             )
         else:
-            corrected_sales = observed_sales
+            corrected_sales = self._correct_sales(observed_sales, as_of, state.censored_days)
+            forecast = [float(x) for x in forecast]
 
         correction = 0.0
         if observed_sales:
             correction = (sum(corrected_sales) - sum(observed_sales)) / len(observed_sales)
-
-        if forecast is None:
-            forecast = self.forecaster.forecast(
-                self.store_id, state.product_id, corrected_sales, as_of, horizon
-            )
-        forecast = [float(x) for x in forecast]
 
         available = state.on_hand + state.in_transit
         avg_daily = float(np.mean(forecast)) if forecast else 0.0

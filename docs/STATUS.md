@@ -17,7 +17,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | FR2.1 | Gradient-boosted forecaster | IMPLEMENTED | LightGBM, MAE 5.327 vs 5.547 moving average |
 | FR2.2 | Features incl. store/product one-hot or embeddings | PARTIAL | 19 features, but store/product indices enter as numbers; `CATEGORICAL_COLUMNS` declared, never used. Decision D5 |
 | FR2.3 | Training script | IMPLEMENTED | `ml_models/train_forecaster.py` |
-| FR2.4 | Inference endpoint: takes recent sales, returns forecasts | **MISSING** | Only `GET /api/v1/forecasts`, which reads stored metrics; no POST endpoint accepting sales |
+| FR2.4 | Inference endpoint: takes recent sales, returns forecasts | IMPLEMENTED | `POST /api/v1/forecast` reuses `StoreAgent.forecast_sales` (`decensor_sales` + `DemandForecaster`); exact match with internal forecast path verified in `tests/test_forecast_api.py` (`94 passed, 3 xfailed`; live probe `200 OK`, backend `lightgbm`) |
 | FR3.1 | Store Agent per store | PARTIAL | Exists, but runs in the cloud service, not at the edge. Decision D1 |
 | FR3.2 | Days of cover, shortage flag, excess flag | IMPLEMENTED | `agents/store_agent.py` |
 | FR3.3 | Store Agent sends compact summary to coordinator | PARTIAL | Edge sends raw state; the cloud computes the summary |
@@ -64,7 +64,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | 0 | Baseline and guardrails | 1 | done (`docs/baseline_pip_freeze.txt`, `/audit`) |
 | 1 | Test foundation, CI, dependency pinning | 1 | done (`40 passed, 10 xfailed`; `33 passed, 0 failed`; `ruff check .` passed) |
 | 2 | Correctness and input validation | 1 | done — awaiting decreasing-`sim_day` approval (`62 passed, 3 xfailed` non-slow + golden test exact match; `33 passed, 0 failed`; `ruff check .` passed) |
-| 3 | Specification gap closure (forecast endpoint) | 1 | not started |
+| 3 | Specification gap closure (forecast endpoint) | 1 | done (`94 passed, 3 xfailed`; `33 passed, 0 failed`; `ruff check .` passed; golden exact match) |
 | 4 | Early provisional deployment | 1 | not started |
 | 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | not started |
 | 6 | Security | 2 | not started |
