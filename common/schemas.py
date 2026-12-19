@@ -10,17 +10,28 @@ it changes in exactly one place.
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 # Validation bounds shared across schemas and services.
 # 365 days covers one full seasonal cycle (exceeding the 28-day edge window,
 # 60-day edge deque, and 180-day training history) while blocking DoS payloads.
 MAX_RECENT_SALES_LENGTH = 365
+MIN_FORECAST_HORIZON = 1
+MAX_FORECAST_HORIZON = 30
+
+
+def _validate_recent_sales_values(values: List[float]) -> List[float]:
+    for idx, value in enumerate(values):
+        if not math.isfinite(value):
+            raise ValueError(f"recent_sales[{idx}] must be finite, got {value}")
+        if value < 0:
+            raise ValueError(f"recent_sales[{idx}] must be >= 0, got {value}")
+    return values
 
 
 def utc_now() -> datetime:
@@ -83,12 +94,7 @@ class ProductState(BaseModel):
     @field_validator("recent_sales")
     @classmethod
     def _validate_recent_sales(cls, values: List[float]) -> List[float]:
-        for idx, value in enumerate(values):
-            if not math.isfinite(value):
-                raise ValueError(f"recent_sales[{idx}] must be finite, got {value}")
-            if value < 0:
-                raise ValueError(f"recent_sales[{idx}] must be >= 0, got {value}")
-        return values
+        return _validate_recent_sales_values(values)
 
 
 class StoreStateUpdate(BaseModel):
@@ -211,6 +217,109 @@ class StateUpdateResponse(BaseModel):
     transfers_out: List[TransferRecommendation] = Field(default_factory=list)
     transfers_in: List[TransferRecommendation] = Field(default_factory=list)
     message: str = ""
+
+
+class ForecastRequest(BaseModel):
+    """Input payload for direct demand forecasting (POST /api/v1/forecast)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "store_id": "S1",
+                "product_id": "P01",
+                "recent_sales": [
+                    18.0, 20.0, 17.0, 22.0, 25.0, 29.0, 26.0,
+                    19.0, 18.0, 21.0, 23.0, 27.0, 30.0, 28.0,
+                ],
+                "last_date": "2025-06-30",
+                "horizon": 7,
+                "censored_days": [
+                    False, False, False, False, False, False, False,
+                    False, False, False, False, False, False, True,
+                ],
+            }
+        }
+    )
+
+    store_id: str = Field(min_length=1, description="Configured store identifier, e.g. S1")
+    product_id: str = Field(min_length=1, description="Configured product identifier, e.g. P01")
+    recent_sales: List[float] = Field(
+        min_length=1,
+        max_length=MAX_RECENT_SALES_LENGTH,
+        description="Units sold per day, oldest first, ending on last_date",
+    )
+    last_date: date = Field(description="Date of the final observation in recent_sales (YYYY-MM-DD)")
+    horizon: int = Field(
+        ge=MIN_FORECAST_HORIZON,
+        le=MAX_FORECAST_HORIZON,
+        description="Number of future days to forecast (1..30 inclusive)",
+    )
+    censored_days: Optional[List[StrictBool]] = Field(
+        default=None,
+        description=(
+            "Optional stockout flags aligned with recent_sales: True where the shelf ended "
+            "the day empty. When non-empty, length must match recent_sales."
+        ),
+    )
+
+    @field_validator("recent_sales")
+    @classmethod
+    def _validate_recent_sales(cls, values: List[float]) -> List[float]:
+        return _validate_recent_sales_values(values)
+
+    @model_validator(mode="after")
+    def _validate_cross_fields(self) -> "ForecastRequest":
+        if self.censored_days and len(self.censored_days) != len(self.recent_sales):
+            raise ValueError(
+                f"censored_days length ({len(self.censored_days)}) must match "
+                f"recent_sales length ({len(self.recent_sales)})"
+            )
+        if self.last_date > date.max - timedelta(days=self.horizon):
+            raise ValueError(
+                f"last_date {self.last_date} plus horizon {self.horizon} exceeds maximum valid date"
+            )
+        return self
+
+
+class ForecastResponse(BaseModel):
+    """Output payload returned by POST /api/v1/forecast."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "store_id": "S1",
+                "product_id": "P01",
+                "last_date": "2025-06-30",
+                "horizon": 7,
+                "dates": [
+                    "2025-07-01",
+                    "2025-07-02",
+                    "2025-07-03",
+                    "2025-07-04",
+                    "2025-07-05",
+                    "2025-07-06",
+                    "2025-07-07",
+                ],
+                "forecast": [17.87, 16.26, 27.53, 32.93, 39.2, 33.98, 20.6],
+                "backend": "lightgbm",
+                "decensor_applied": False,
+                "generated_at": "2025-06-30T18:30:00Z",
+            }
+        }
+    )
+
+    store_id: str
+    product_id: str
+    last_date: date
+    horizon: int
+    dates: List[date]
+    forecast: List[float]
+    backend: str = Field(description="Forecasting model backend used, e.g. lightgbm")
+    decensor_applied: bool = Field(
+        default=False,
+        description="Whether censored-demand unconstraining adjusted recent_sales before forecasting",
+    )
+    generated_at: datetime = Field(default_factory=utc_now)
 
 
 class Snapshot(BaseModel):

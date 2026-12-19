@@ -38,6 +38,8 @@ from common.config import api_key, load_config
 from common.schemas import (
     Alert,
     CoordinationResult,
+    ForecastRequest,
+    ForecastResponse,
     ProductMetrics,
     Snapshot,
     StateUpdateResponse,
@@ -266,6 +268,61 @@ def get_inventory():
 @app.get("/api/v1/metrics", response_model=List[ProductMetrics], tags=["dashboard"])
 def get_metrics():
     return state.all_metrics()
+
+
+@app.post(
+    "/api/v1/forecast",
+    response_model=ForecastResponse,
+    tags=["forecast"],
+    summary="Generate demand forecast from recent sales",
+    responses={
+        400: {"description": "Unknown store_id"},
+        401: {"description": "Invalid or missing X-API-Key header"},
+        422: {"description": "Validation error or unknown product_id"},
+    },
+)
+def post_forecast(req: ForecastRequest, _: None = Depends(require_api_key)):
+    """
+    Stateless demand inference endpoint (FR2.4).
+
+    Reuses the Store Agent's exact censoring and DemandForecaster path so
+    identical inputs always return identical forecast values.
+    """
+    agent = store_agents.get(req.store_id)
+    if agent is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown store '{req.store_id}'. Configured: {cfg.store_ids}",
+        )
+    if req.product_id not in set(cfg.product_ids):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown product_id '{req.product_id}'. Configured: {cfg.product_ids}",
+        )
+
+    values, corrected = agent.forecast_sales(
+        product_id=req.product_id,
+        recent_sales=req.recent_sales,
+        as_of=req.last_date,
+        horizon=req.horizon,
+        censored_days=req.censored_days,
+    )
+    forecast_dates = [req.last_date + timedelta(days=i + 1) for i in range(len(values))]
+    decensor_applied = any(
+        corrected_val != observed_val
+        for corrected_val, observed_val in zip(corrected, req.recent_sales)
+    )
+
+    return ForecastResponse(
+        store_id=req.store_id,
+        product_id=req.product_id,
+        last_date=req.last_date,
+        horizon=req.horizon,
+        dates=forecast_dates,
+        forecast=values,
+        backend=forecaster.backend,
+        decensor_applied=decensor_applied,
+    )
 
 
 @app.get("/api/v1/forecasts", tags=["dashboard"])

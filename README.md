@@ -460,6 +460,7 @@ computed. That is the point: explanations that cannot drift from the decision th
 | POST | `/api/v1/coordinate` | force a coordination round now |
 | GET | `/api/v1/inventory` | current stock per store and product |
 | GET | `/api/v1/metrics` | full Store Agent output |
+| POST | `/api/v1/forecast` | stateless demand forecast from recent sales and optional stockout flags |
 | GET | `/api/v1/forecasts` | forecast curves, filterable by store/product |
 | GET | `/api/v1/alerts` | shortage and overstock alerts |
 | GET | `/api/v1/recommendations` | transfers from the latest round |
