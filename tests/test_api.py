@@ -180,3 +180,65 @@ def test_api_key_authentication_enforced_when_configured(
 
     # Clean up state explicitly
     cloud_main.state.reset()
+
+
+def test_api_persists_full_state_across_restart(
+    cfg: AppConfig,
+    make_state_payload: Callable[..., dict],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    from cloud_service.state_store import build_state_store
+
+    db_url = f"sqlite:///{(tmp_path / 'api_restart.db').as_posix()}"
+    original_state = cloud_main.state
+    monkeypatch.setenv("API_KEY", "")
+
+    store_1 = build_state_store(db_url, auto_migrate=True)
+    monkeypatch.setattr(cloud_main, "state", store_1)
+    try:
+        with TestClient(cloud_main.app) as tc:
+            s3_resp = _post_all_stores_with_imbalance(tc, cfg, make_state_payload)
+            assert len(s3_resp["transfers_out"]) >= 1
+            transfer_id = s3_resp["transfers_out"][0]["transfer_id"]
+            assert tc.post(f"/api/v1/transfers/{transfer_id}/received").status_code == 200
+            before_snap = tc.get("/api/v1/snapshot").json()
+            before_transfers = tc.get("/api/v1/transfers").json()
+    finally:
+        store_1.close()
+
+    # Simulate a complete cloud process restart connected to the same database.
+    store_2 = build_state_store(db_url, auto_migrate=False)
+    monkeypatch.setattr(cloud_main, "state", store_2)
+    try:
+        with TestClient(cloud_main.app) as tc:
+            health = tc.get("/health").json()
+            assert health["sim_day"] == 1
+            assert health["stores_reporting"] == ["S1", "S2", "S3"]
+
+            after_snap = tc.get("/api/v1/snapshot").json()
+            assert after_snap["sim_day"] == before_snap["sim_day"]
+            assert after_snap["stores_reporting"] == before_snap["stores_reporting"]
+            assert after_snap["kpis"] == before_snap["kpis"]
+            assert after_snap["alerts"] == before_snap["alerts"]
+            assert len(after_snap["metrics"]) == len(before_snap["metrics"])
+
+            after_transfers = tc.get("/api/v1/transfers").json()
+            assert [t["transfer_id"] for t in after_transfers] == [
+                t["transfer_id"] for t in before_transfers
+            ]
+            assert after_transfers[0]["status"] == "RECEIVED"
+
+            # Recommendations must hydrate authoritative RECEIVED status too.
+            recs = tc.get("/api/v1/recommendations").json()
+            rec_by_id = {r["transfer_id"]: r for r in recs}
+            assert rec_by_id[transfer_id]["status"] == "RECEIVED"
+
+            # Already-delivered S3 must NOT receive the transfer again after restart.
+            replay = tc.post("/api/v1/state", json=make_state_payload("S3", sim_day=1))
+            assert replay.status_code == 200
+            assert replay.json()["transfers_out"] == []
+            assert replay.json()["transfers_in"] == []
+    finally:
+        store_2.close()
+        monkeypatch.setattr(cloud_main, "state", original_state)

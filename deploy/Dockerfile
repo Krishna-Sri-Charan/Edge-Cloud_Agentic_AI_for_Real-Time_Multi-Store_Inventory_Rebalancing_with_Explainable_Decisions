@@ -33,6 +33,8 @@ COPY ml_models/   ./ml_models/
 COPY cloud_service/ ./cloud_service/
 COPY simulation/  ./simulation/
 COPY configs/     ./configs/
+COPY alembic.ini  ./alembic.ini
+COPY alembic/     ./alembic/
 
 EXPOSE 8000
 

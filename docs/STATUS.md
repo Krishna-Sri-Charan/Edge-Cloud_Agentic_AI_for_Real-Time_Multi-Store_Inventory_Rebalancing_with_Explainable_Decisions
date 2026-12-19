@@ -12,7 +12,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | FR1.1 | At least 3 stores, 10–20 products | IMPLEMENTED | 3 stores, 15 products in `configs/config.yaml` |
 | FR1.2 | Seasonality, spikes, per-store/product baselines | IMPLEMENTED | `simulation/demand_model.py`; weekday pattern verified in `generate_data` output |
 | FR1.3 | Inventory per store and product | IMPLEMENTED | `edge_service/local_state.py` |
-| FR1.4 | API to push new sales events edge → cloud | PARTIAL | Sales travel inside `POST /api/v1/state` (`recent_sales`); no discrete sales-event endpoint. Decision D2 |
+| FR1.4 | API to push new sales events edge → cloud | IMPLEMENTED | `POST /api/v1/sales` (D2) performs idempotent batch upsert into `sales_events` keyed by `(store_id, product_id, sale_date)` with Phase 2 validation and `require_api_key` auth; verified in `tests/test_sales_api.py` (restart persistence, dedupe, validation, auth). Live edge still uses `POST /api/v1/state` heartbeats |
 | FR1.5 | API to fetch inventory and recommendations | IMPLEMENTED | `/api/v1/inventory`, `/recommendations`, `/snapshot` |
 | FR2.1 | Gradient-boosted forecaster | IMPLEMENTED | LightGBM, MAE 5.327 vs 5.547 moving average |
 | FR2.2 | Features incl. store/product one-hot or embeddings | PARTIAL | 19 features, but store/product indices enter as numbers; `CATEGORICAL_COLUMNS` declared, never used. Decision D5 |
@@ -50,7 +50,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | Q5 | Medium | `/reset` and `/coordinate` unauthenticated whenever `API_KEY` is unset | Reproduced: `/reset` → 200 |
 | Q6 | Medium | **Resolved (Phase 1):** Automated pytest suite (`40 passed, 10 xfailed`), FastAPI API tests, slow golden regression test, Ruff lint-only config, and multi-OS CI workflow added | `tests/`, `pyproject.toml`, `.github/workflows/ci.yml` |
 | Q7 | Medium | **Resolved (Phase 1):** Dependencies pinned in `requirements.lock` (65 packages, Python 3.11 & 3.12 compatible); ranges preserved in `requirements.txt` and `deploy/requirements-cloud.txt` | `requirements.lock` (`pip check` passes) |
-| Q8 | Medium | State is in memory; restart loses transfer history and risks re-delivering transfers | `StateStore` |
+| Q8 | Medium | **Resolved (Phase 5):** `StateStoreProtocol` extracted; `SqlStateStore` (SQLAlchemy 2.0 Core + Alembic `0001_initial_cloud_state`) persists `cloud_runtime`, `store_state`, `store_metrics`, `transfers` (monotonic `seq`), `delivery_log` PK `(transfer_id, store_id)`, `coordination_runs`, and `sales_events` via `DATABASE_URL` (`InMemoryStateStore` remains default when unset). Restart durability, atomic delivery, concurrent `coordinate_once`, and HTTP 503 failure handling verified on SQLite (`tests/test_state_store_persistence.py`, `tests/test_api.py`); live PostgreSQL runtime `NOT VERIFIED` (`TEST_POSTGRES_URL` unset) | `cloud_service/db.py`, `cloud_service/state_store.py`, `cloud_service/main.py`, `alembic/` |
 | Q9 | Low | **Resolved (Phase 2):** Replaced all 6 `datetime.utcnow()` calls with shared timezone-aware `utc_now()` (`datetime.now(timezone.utc)`); verified `/health` uptime subtraction and default timestamps are all UTC-aware with zero `utcnow` deprecation warnings | `common/schemas.py`, `cloud_service/state_store.py`, `cloud_service/main.py`, `tests/test_validation.py` |
 | Q10 | Low | `print()` used instead of `logging` in services | grep |
 | Q11 | Low | Live edge cannot run on real data; only the offline `Scenario` can | `edge_service/main.py` builds `DemandModel` only |
@@ -66,7 +66,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | 2 | Correctness and input validation | 1 | done — awaiting decreasing-`sim_day` approval (`62 passed, 3 xfailed` non-slow + golden test exact match; `33 passed, 0 failed`; `ruff check .` passed) |
 | 3 | Specification gap closure (forecast endpoint) | 1 | done (`94 passed, 3 xfailed`; `33 passed, 0 failed`; `ruff check .` passed; golden exact match) |
 | 4 | Early provisional deployment | 1 | done — provisional (`docs/deployment_notes.md`; `33 passed, 0 failed`; `93 passed, 3 xfailed`; golden `1 passed`; Ruff clean; local `/health` `forecaster_trained: true`; retrain command skipped to preserve pre-existing `forecaster_meta.json` edit) |
-| 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | not started |
+| 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | done — SQLite verified; live PostgreSQL `NOT VERIFIED` (`107 passed, 1 skipped, 3 xfailed`; golden `1 passed`; `33 passed, 0 failed`; `ruff check .` passed; `pip check` clean) |
 | 6 | Security | 2 | not started |
 | 7 | Edge resilience, durable edge ledger, architecture alignment | 2 | not started |
 | 8 | Human approval workflow (if D4 = yes) | 2 | not started |

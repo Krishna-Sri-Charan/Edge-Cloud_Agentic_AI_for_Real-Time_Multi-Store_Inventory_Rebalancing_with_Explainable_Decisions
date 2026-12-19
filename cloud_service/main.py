@@ -22,6 +22,7 @@ the viva, it is the quickest way to show the API surface.
 from __future__ import annotations
 
 import math
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import List, Optional
 
@@ -30,24 +31,33 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from agents.coordinator_agent import CoordinatorAgent
 from agents.explainer import Explainer
 from agents.store_agent import StoreAgent
-from common.config import api_key, load_config
+from common.config import (
+    api_key,
+    database_url,
+    db_auto_migrate,
+    db_connect_timeout,
+    load_config,
+)
 from common.schemas import (
     Alert,
     CoordinationResult,
     ForecastRequest,
     ForecastResponse,
     ProductMetrics,
+    SalesIngestRequest,
+    SalesIngestResponse,
     Snapshot,
     StateUpdateResponse,
     StoreStateUpdate,
     TransferRecommendation,
     utc_now,
 )
-from cloud_service.state_store import StateStore
+from cloud_service.state_store import StateStoreProtocol, build_state_store
 from ml_models.forecaster import DemandForecaster
 
 # --------------------------------------------------------------------------- #
@@ -61,7 +71,20 @@ explainer = Explainer(
 )
 coordinator = CoordinatorAgent(cfg, explainer=explainer)
 store_agents = {s.id: StoreAgent(cfg, s.id, forecaster) for s in cfg.stores}
-state = StateStore()
+state: StateStoreProtocol = build_state_store(
+    database_url(),
+    auto_migrate=db_auto_migrate(cfg.cloud.auto_migrate),
+    connect_timeout=db_connect_timeout(cfg.cloud.db_connect_timeout_seconds),
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        state.close()
+
 
 app = FastAPI(
     title=cfg.meta.get("project_name", "Inventory Rebalancing Cloud"),
@@ -70,6 +93,7 @@ app = FastAPI(
         "Cloud coordinator for edge-cloud agentic inventory rebalancing. "
         "Edge nodes POST their state; the coordinator returns explainable transfers."
     ),
+    lifespan=lifespan,
 )
 
 # The dashboard may run on a different port/host, so allow browser calls.
@@ -101,6 +125,15 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     return JSONResponse(
         status_code=422,
         content={"detail": jsonable_encoder(_sanitize_non_finite(exc.errors()))},
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_exception_handler(request: Request, exc: SQLAlchemyError):
+    """Return HTTP 503 cleanly without leaking connection strings or SQL details."""
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database temporarily unavailable"},
     )
 
 
@@ -152,16 +185,14 @@ def maybe_coordinate(sim_day: int) -> Optional[CoordinationResult]:
     Waiting for all stores matters: the coordinator can only balance the
     network if it can see the whole network. Running it once per day also
     prevents the same shortage being 'fixed' several times before the first
-    shipment arrives.
+    shipment arrives. Executed atomically via ``state.coordinate_once`` so
+    concurrent heartbeats cannot persist duplicate transfers.
     """
-    if state.last_coordinated_day >= sim_day:
-        return state.last_result
-    if not state.all_stores_reported_day(cfg.store_ids, sim_day):
-        return None
-
-    result = coordinator.coordinate(state.all_metrics(), sim_day=sim_day)
-    state.register_result(result)
-    return result
+    return state.coordinate_once(
+        sim_day=sim_day,
+        expected_stores=cfg.store_ids,
+        coordinate_fn=lambda metrics: coordinator.coordinate(metrics, sim_day=sim_day),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -233,6 +264,48 @@ def post_state(update: StoreStateUpdate, _: None = Depends(require_api_key)):
             f"{len(outgoing)} outgoing / {len(incoming)} incoming transfer(s); "
             f"forecaster={forecaster.backend}"
         ),
+    )
+
+
+@app.post(
+    "/api/v1/sales",
+    response_model=SalesIngestResponse,
+    tags=["edge"],
+    summary="Ingest daily sales events (idempotent upsert)",
+    responses={
+        400: {"description": "Unknown store_id"},
+        401: {"description": "Invalid or missing X-API-Key header"},
+        422: {"description": "Validation error or unknown product_id"},
+        503: {"description": "Database temporarily unavailable"},
+    },
+)
+def post_sales(req: SalesIngestRequest, _: None = Depends(require_api_key)):
+    """
+    Discrete daily sales-event ingestion endpoint (FR1.4 / D2).
+
+    Upserts each event keyed by ``(store_id, product_id, date)`` so retries
+    are safe and never duplicate historical observations.
+    """
+    if req.store_id not in store_agents:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown store '{req.store_id}'. Configured: {cfg.store_ids}",
+        )
+    known_products = set(cfg.product_ids)
+    unknown_products = sorted(
+        {ev.product_id for ev in req.events if ev.product_id not in known_products}
+    )
+    if unknown_products:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown product_id(s): {unknown_products}. Configured: {cfg.product_ids}",
+        )
+
+    upserted = state.upsert_sales(req.store_id, req.events)
+    return SalesIngestResponse(
+        store_id=req.store_id,
+        upserted=upserted,
+        message=f"Upserted {upserted} sales event(s) for {req.store_id}",
     )
 
 
@@ -334,7 +407,7 @@ def get_forecasts(store_id: Optional[str] = None, product_id: Optional[str] = No
             continue
         if product_id and m.product_id != product_id:
             continue
-        update = state.latest_state.get(m.store_id)
+        update = state.get_state(m.store_id)
         base = update.as_of_date if update else cfg.history_end_date
         out.append(
             {
