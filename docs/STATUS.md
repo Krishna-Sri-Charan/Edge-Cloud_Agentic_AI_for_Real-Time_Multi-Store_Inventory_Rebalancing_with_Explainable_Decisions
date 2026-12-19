@@ -28,7 +28,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | FR4.2 | Model feature importance | PARTIAL | Global gain importance only; no per-prediction attribution. Acceptable under "and/or" |
 | FR5.1 | Edge service as separate Python process | IMPLEMENTED | `edge_service/main.py` |
 | FR5.2 | Edge applies received transfers to local inventory | IMPLEMENTED | `EdgeNode.apply_transfers` |
-| FR5.3 | Cloud hosted on a free-tier platform | **MISSING** | Never deployed; all runs on 127.0.0.1. Dockerfile and render.yaml never built or run |
+| FR5.3 | Cloud hosted on a free-tier platform | IMPLEMENTED | Provisional native Python deployment live on Render free tier (`https://inventory-rebalancing-cloud.onrender.com`): `GET /health` `200 OK` (`forecaster_trained=true`), unauthenticated `POST /api/v1/forecast` `401`, 10-day concurrent `S1`/`S2`/`S3` run + dashboard connected via `GET /api/v1/snapshot`, `S1` 100-day outage/resume (`offline_ticks=36`, final health `sim_day=100`, `stores_reporting={S1}`, `forecaster_trained=True`). Evidence & `NOT VERIFIED` items in `docs/deployment_notes.md`; hardening/Docker in Phases 5, 6, 10 |
 | FR5.4 | Configurable cloud URL | IMPLEMENTED | `CLOUD_URL` in `.env` |
 | FR6.1 | Dashboard: inventory, forecast, alerts, transfers, explanations | IMPLEMENTED | Streamlit; verified running on the user's Windows machine |
 | FR6.2 | Auto-refresh | IMPLEMENTED | Sidebar toggle |
@@ -55,7 +55,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | Q10 | Low | `print()` used instead of `logging` in services | grep |
 | Q11 | Low | Live edge cannot run on real data; only the offline `Scenario` can | `edge_service/main.py` builds `DemandModel` only |
 | Q13 | High | Edge ledger is in memory: restarting an edge process resets on-hand stock to the opening level and the day counter to 0 | `LocalInventory.__init__` sets `sim_day = 0` and `initial_stock()`; no persistence code in `edge_service/` |
-| Q12 | Info | Docker build, Render deploy and `run_local_demo.sh` never executed | No Docker in the audit sandbox |
+| Q12 | Info | **Partial (Phase 4):** Native Python Render deployment executed and verified provisionally (`docs/deployment_notes.md`); Docker build/run (`deploy/Dockerfile`) and `scripts/run_local_demo.sh` remain `NOT VERIFIED` (Phase 10) | `https://inventory-rebalancing-cloud.onrender.com`, `docs/deployment_notes.md` |
 
 ## C. Phase progress
 
@@ -65,7 +65,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | 1 | Test foundation, CI, dependency pinning | 1 | done (`40 passed, 10 xfailed`; `33 passed, 0 failed`; `ruff check .` passed) |
 | 2 | Correctness and input validation | 1 | done — awaiting decreasing-`sim_day` approval (`62 passed, 3 xfailed` non-slow + golden test exact match; `33 passed, 0 failed`; `ruff check .` passed) |
 | 3 | Specification gap closure (forecast endpoint) | 1 | done (`94 passed, 3 xfailed`; `33 passed, 0 failed`; `ruff check .` passed; golden exact match) |
-| 4 | Early provisional deployment | 1 | not started |
+| 4 | Early provisional deployment | 1 | done — provisional (`docs/deployment_notes.md`; `33 passed, 0 failed`; `93 passed, 3 xfailed`; golden `1 passed`; Ruff clean; local `/health` `forecaster_trained: true`; retrain command skipped to preserve pre-existing `forecaster_meta.json` edit) |
 | 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | not started |
 | 6 | Security | 2 | not started |
 | 7 | Edge resilience, durable edge ledger, architecture alignment | 2 | not started |
