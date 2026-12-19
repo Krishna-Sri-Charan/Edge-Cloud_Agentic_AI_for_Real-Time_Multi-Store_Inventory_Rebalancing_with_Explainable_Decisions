@@ -457,6 +457,7 @@ computed. That is the point: explanations that cannot drift from the decision th
 | GET | `/health` | liveness, sim day, which stores are reporting |
 | GET | `/api/v1/config` | stores, products, thresholds (for the dashboard) |
 | POST | `/api/v1/state` | **edge heartbeat**; returns metrics + transfers for that store |
+| POST | `/api/v1/sales` | ingest daily sales events (idempotent upsert keyed by store, product, date) |
 | POST | `/api/v1/coordinate` | force a coordination round now |
 | GET | `/api/v1/inventory` | current stock per store and product |
 | GET | `/api/v1/metrics` | full Store Agent output |

@@ -9,6 +9,14 @@ logs_*.txt
 #   python -m simulation.generate_data
 #   python -m simulation.run_simulation
 data/*.csv
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 reports/*.png
 reports/*.csv
 

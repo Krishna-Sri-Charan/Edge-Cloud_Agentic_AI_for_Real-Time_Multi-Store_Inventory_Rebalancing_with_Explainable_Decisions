@@ -131,6 +131,8 @@ class CloudConfig:
     base_url: str
     coordinate_on_every_update: bool
     max_sim_day: int = 3650
+    auto_migrate: bool = False
+    db_connect_timeout_seconds: int = 10
 
 
 # --------------------------------------------------------------------------- #
@@ -248,3 +250,30 @@ def cloud_base_url(cfg: AppConfig) -> str:
 def api_key() -> str:
     load_dotenv_if_present()
     return os.getenv("API_KEY", "").strip()
+
+
+def database_url() -> str:
+    """Return configured DATABASE_URL, or empty string for in-memory state."""
+    load_dotenv_if_present()
+    return os.getenv("DATABASE_URL", "").strip()
+
+
+def db_auto_migrate(default: bool = False) -> bool:
+    """Whether to run Alembic migrations automatically during cloud startup."""
+    load_dotenv_if_present()
+    raw = os.getenv("DB_AUTO_MIGRATE", "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def db_connect_timeout(default: int = 10) -> int:
+    """PostgreSQL connect timeout in seconds (falls back to default if unset)."""
+    load_dotenv_if_present()
+    raw = os.getenv("DB_CONNECT_TIMEOUT", "").strip()
+    if not raw:
+        return default
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"DB_CONNECT_TIMEOUT must be > 0, got {value}")
+    return value

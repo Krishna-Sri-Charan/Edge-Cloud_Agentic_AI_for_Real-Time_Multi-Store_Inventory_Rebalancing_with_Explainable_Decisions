@@ -21,3 +21,7 @@ services:
         value: configs/config.yaml
       - key: API_KEY
         sync: false            # set this yourself in the Render dashboard
+      - key: DATABASE_URL
+        sync: false            # hosted PostgreSQL URL; leave unset for ephemeral in-memory mode
+      - key: DB_AUTO_MIGRATE
+        value: "false"         # set "true" for automatic Alembic upgrade on single-instance startup

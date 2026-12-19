@@ -23,14 +23,20 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, 
 MAX_RECENT_SALES_LENGTH = 365
 MIN_FORECAST_HORIZON = 1
 MAX_FORECAST_HORIZON = 30
+MAX_SALES_BATCH_LENGTH = 500
+
+
+def _validate_non_negative_finite(value: float, label: str) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"{label} must be finite, got {value}")
+    if value < 0:
+        raise ValueError(f"{label} must be >= 0, got {value}")
+    return value
 
 
 def _validate_recent_sales_values(values: List[float]) -> List[float]:
     for idx, value in enumerate(values):
-        if not math.isfinite(value):
-            raise ValueError(f"recent_sales[{idx}] must be finite, got {value}")
-        if value < 0:
-            raise ValueError(f"recent_sales[{idx}] must be >= 0, got {value}")
+        _validate_non_negative_finite(value, f"recent_sales[{idx}]")
     return values
 
 
@@ -320,6 +326,61 @@ class ForecastResponse(BaseModel):
         description="Whether censored-demand unconstraining adjusted recent_sales before forecasting",
     )
     generated_at: datetime = Field(default_factory=utc_now)
+
+
+class SalesEvent(BaseModel):
+    """One daily sales observation pushed by an edge node (FR1.4 / D2)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    product_id: str = Field(min_length=1, description="Configured product identifier, e.g. P01")
+    sale_date: date = Field(alias="date", description="Calendar date of the sale (YYYY-MM-DD)")
+    quantity: float = Field(description="Units sold on this date (>= 0, finite)")
+    censored: StrictBool = Field(
+        default=False,
+        description="True when the shelf ran out of stock on this date",
+    )
+
+    @field_validator("quantity")
+    @classmethod
+    def _validate_quantity(cls, value: float) -> float:
+        return _validate_non_negative_finite(value, "quantity")
+
+
+class SalesIngestRequest(BaseModel):
+    """Batch payload for POST /api/v1/sales (idempotent upsert)."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "store_id": "S1",
+                "events": [
+                    {
+                        "product_id": "P01",
+                        "date": "2025-07-01",
+                        "quantity": 24.0,
+                        "censored": False,
+                    }
+                ],
+            }
+        }
+    )
+
+    store_id: str = Field(min_length=1, description="Configured store identifier, e.g. S1")
+    events: List[SalesEvent] = Field(
+        min_length=1,
+        max_length=MAX_SALES_BATCH_LENGTH,
+        description="Daily sales events to upsert, keyed by (store_id, product_id, date)",
+    )
+
+
+class SalesIngestResponse(BaseModel):
+    """Confirmation returned by POST /api/v1/sales."""
+
+    accepted: bool = True
+    store_id: str
+    upserted: int
+    message: str = ""
 
 
 class Snapshot(BaseModel):
