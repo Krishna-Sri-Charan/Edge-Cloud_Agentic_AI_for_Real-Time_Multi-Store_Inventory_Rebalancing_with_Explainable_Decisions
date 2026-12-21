@@ -144,6 +144,15 @@ edge:
   tick_seconds: 3.0             # wall-clock seconds between ticks
   days_per_tick: 1              # simulated days advanced per tick
   recent_sales_window: 28       # days of sales history sent to the cloud
+  persist_ledger: true          # durable per-store SQLite ledger (Phase 7 / Q13)
+  ledger_dir: "data"            # relative to repo root, or absolute path
+  sales_source: "simulated"     # "simulated" | "csv_replay" (Phase 7 / Q11)
+  replay_csv_path: ""           # CSV path when sales_source is "csv_replay"
+  request_timeout_seconds: 30.0 # covers free-tier cloud cold starts
+  http_max_retries: 3           # transient network/5xx/429 retries per request
+  http_backoff_base_seconds: 0.5
+  http_backoff_max_seconds: 8.0
+  local_store_agent_enabled: true  # hybrid edge StoreAgent fallback (D1)
 
 cloud:
   host: "0.0.0.0"

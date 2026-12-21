@@ -123,6 +123,15 @@ class EdgeConfig:
     tick_seconds: float
     days_per_tick: int
     recent_sales_window: int
+    persist_ledger: bool = True
+    ledger_dir: str = "data"
+    sales_source: str = "simulated"
+    replay_csv_path: str = ""
+    request_timeout_seconds: float = 30.0
+    http_max_retries: int = 3
+    http_backoff_base_seconds: float = 0.5
+    http_backoff_max_seconds: float = 8.0
+    local_store_agent_enabled: bool = True
 
 
 DEFAULT_DEV_CORS_ORIGINS: List[str] = ["http://localhost:8501", "http://127.0.0.1:8501"]
@@ -372,3 +381,28 @@ def db_connect_timeout(default: int = 10) -> int:
     if value <= 0:
         raise ValueError(f"DB_CONNECT_TIMEOUT must be > 0, got {value}")
     return value
+
+
+def edge_persist_ledger(default: bool = True) -> bool:
+    """Whether the edge node persists its inventory ledger to local SQLite."""
+    load_dotenv_if_present()
+    raw = os.getenv("EDGE_PERSIST_LEDGER", "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(
+        f"Invalid EDGE_PERSIST_LEDGER={raw!r}. Expected a boolean (true/false/1/0)."
+    )
+
+
+def edge_ledger_dir(default: str = "data") -> Path:
+    """Resolve the directory used for per-store edge SQLite ledger files."""
+    load_dotenv_if_present()
+    raw = os.getenv("EDGE_LEDGER_DIR", "").strip() or default
+    path = Path(raw)
+    if not path.is_absolute():
+        path = ROOT_DIR / path
+    return path
