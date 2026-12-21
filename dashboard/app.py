@@ -30,7 +30,7 @@ import streamlit as st
 # Allow "streamlit run dashboard/app.py" from the repo root to import common/
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from common.config import api_key, cloud_base_url, load_config  # noqa: E402
+from common.config import admin_api_key, cloud_base_url, load_config  # noqa: E402
 
 st.set_page_config(
     page_title="Multi-Store Inventory Rebalancing",
@@ -73,6 +73,14 @@ default_url = os.getenv("CLOUD_URL", cloud_base_url(cfg))
 
 st.sidebar.title("Controls")
 cloud_url = st.sidebar.text_input("Cloud service URL", value=default_url).rstrip("/")
+env_admin_key = admin_api_key()
+key_override = st.sidebar.text_input(
+    "Admin API key (override)",
+    value="",
+    type="password",
+    help="Optional runtime override for ADMIN_API_KEY (never displayed or logged).",
+)
+effective_admin_key = key_override.strip() or env_admin_key
 auto = st.sidebar.checkbox("Auto-refresh", value=True)
 interval = st.sidebar.slider(
     "Refresh every (seconds)", 2, 30, int(cfg.dashboard.get("refresh_seconds", 5))
@@ -80,12 +88,22 @@ interval = st.sidebar.slider(
 if st.sidebar.button("Refresh now"):
     st.cache_data.clear()
 
-snapshot, error = try_fetch(cloud_url, "/api/v1/snapshot", api_key())
+snapshot, error = try_fetch(cloud_url, "/api/v1/snapshot", effective_admin_key)
 
 st.title("Edge-Cloud Agentic Inventory Rebalancing")
 
 if error is not None:
-    st.error(f"Cannot reach the cloud service at {cloud_url}\n\n{error}")
+    if (
+        isinstance(error, requests.HTTPError)
+        and error.response is not None
+        and error.response.status_code == 401
+    ):
+        st.error(
+            f"Authentication failed (HTTP 401) connecting to {cloud_url}. "
+            "Set ADMIN_API_KEY in .env or enter it in the sidebar."
+        )
+    else:
+        st.error(f"Cannot reach the cloud service at {cloud_url}\n\n{error}")
     st.info(
         "Start it with:\n\n"
         "```bash\nuvicorn cloud_service.main:app --port 8000\n```\n\n"

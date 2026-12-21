@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -124,6 +125,11 @@ class EdgeConfig:
     recent_sales_window: int
 
 
+DEFAULT_DEV_CORS_ORIGINS: List[str] = ["http://localhost:8501", "http://127.0.0.1:8501"]
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576
+VALID_ENVIRONMENTS = {"development", "production"}
+
+
 @dataclass
 class CloudConfig:
     host: str
@@ -133,6 +139,7 @@ class CloudConfig:
     max_sim_day: int = 3650
     auto_migrate: bool = False
     db_connect_timeout_seconds: int = 10
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
 # --------------------------------------------------------------------------- #
@@ -248,8 +255,96 @@ def cloud_base_url(cfg: AppConfig) -> str:
 
 
 def api_key() -> str:
+    """Deprecated legacy shared API key (no longer used for authorization)."""
     load_dotenv_if_present()
     return os.getenv("API_KEY", "").strip()
+
+
+def environment() -> str:
+    """Return normalized deployment environment ('development' or 'production')."""
+    load_dotenv_if_present()
+    raw = os.getenv("ENVIRONMENT", "").strip().lower()
+    if not raw:
+        return "development"
+    if raw not in VALID_ENVIRONMENTS:
+        raise ValueError(
+            f"Invalid ENVIRONMENT={raw!r}. Expected one of {sorted(VALID_ENVIRONMENTS)}"
+        )
+    return raw
+
+
+def store_api_keys() -> Dict[str, str]:
+    """Map store_id -> secret from non-empty STORE_KEY_<id> environment variables."""
+    load_dotenv_if_present()
+    prefix = "STORE_KEY_"
+    keys: Dict[str, str] = {}
+    for name, value in os.environ.items():
+        if not name.startswith(prefix):
+            continue
+        store_id = name[len(prefix):]
+        secret = value.strip()
+        if store_id and secret:
+            keys[store_id] = secret
+    return keys
+
+
+def store_api_key(store_id: str) -> str:
+    """Return the configured per-store secret for store_id, or empty string."""
+    load_dotenv_if_present()
+    return os.getenv(f"STORE_KEY_{store_id}", "").strip()
+
+
+def admin_api_key() -> str:
+    """Return the configured administrator secret (ADMIN_API_KEY), or empty string."""
+    load_dotenv_if_present()
+    return os.getenv("ADMIN_API_KEY", "").strip()
+
+
+def _validate_cors_origin(origin: str) -> str:
+    cleaned = origin.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("CORS_ORIGINS contains an empty entry")
+    if "*" in cleaned:
+        raise ValueError("CORS_ORIGINS must not contain wildcard '*'")
+    parsed = urlsplit(cleaned)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(f"Invalid CORS origin entry: {cleaned!r}")
+    return cleaned
+
+
+def cors_allowed_origins(env: Optional[str] = None) -> List[str]:
+    """Return validated CORS origin allowlist from CORS_ORIGINS."""
+    load_dotenv_if_present()
+    resolved_env = env if env is not None else environment()
+    raw = os.getenv("CORS_ORIGINS", "")
+    if not raw.strip():
+        if resolved_env == "production":
+            return []
+        return list(DEFAULT_DEV_CORS_ORIGINS)
+    origins = [_validate_cors_origin(part) for part in raw.split(",") if part.strip()]
+    if not origins:
+        raise ValueError("CORS_ORIGINS must specify at least one valid origin or be empty")
+    return origins
+
+
+def max_request_body_bytes(default: int = DEFAULT_MAX_REQUEST_BODY_BYTES) -> int:
+    """Return configured maximum HTTP request body size in bytes."""
+    load_dotenv_if_present()
+    raw = os.getenv("MAX_REQUEST_BODY_BYTES", "").strip()
+    if not raw:
+        if default <= 0:
+            raise ValueError(f"MAX_REQUEST_BODY_BYTES must be > 0, got {default}")
+        return default
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"MAX_REQUEST_BODY_BYTES must be > 0, got {value}")
+    return value
 
 
 def database_url() -> str:

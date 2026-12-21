@@ -16,7 +16,7 @@ def _post_all_stores_with_imbalance(
     client: TestClient,
     cfg: AppConfig,
     make_state_payload: Callable[..., dict],
-    headers: dict[str, str] | None = None,
+    headers_by_store: dict[str, dict[str, str]] | None = None,
 ) -> dict:
     """Post S1 (shortage), S2 (healthy), S3 (excess) for sim_day=1."""
     s1_products = [
@@ -47,10 +47,22 @@ def _post_all_stores_with_imbalance(
         for p in cfg.products
     ]
 
-    hdrs = headers or {}
-    r1 = client.post("/api/v1/state", json=make_state_payload("S1", sim_day=1, products=s1_products), headers=hdrs)
-    r2 = client.post("/api/v1/state", json=make_state_payload("S2", sim_day=1, products=s2_products), headers=hdrs)
-    r3 = client.post("/api/v1/state", json=make_state_payload("S3", sim_day=1, products=s3_products), headers=hdrs)
+    hdrs = headers_by_store or {}
+    r1 = client.post(
+        "/api/v1/state",
+        json=make_state_payload("S1", sim_day=1, products=s1_products),
+        headers=hdrs.get("S1", {}),
+    )
+    r2 = client.post(
+        "/api/v1/state",
+        json=make_state_payload("S2", sim_day=1, products=s2_products),
+        headers=hdrs.get("S2", {}),
+    )
+    r3 = client.post(
+        "/api/v1/state",
+        json=make_state_payload("S3", sim_day=1, products=s3_products),
+        headers=hdrs.get("S3", {}),
+    )
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert r3.status_code == 200
@@ -75,10 +87,16 @@ def test_meta_endpoints(client: TestClient, cfg: AppConfig) -> None:
 
 
 def test_full_coordination_and_dashboard_endpoints(
-    client: TestClient, cfg: AppConfig, make_state_payload: Callable[..., dict]
+    client: TestClient,
+    cfg: AppConfig,
+    make_state_payload: Callable[..., dict],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("ADMIN_API_KEY", "test-admin-key")
+    admin_headers = {"X-API-Key": "test-admin-key"}
+
     # Coordinate before any store reports returns 409
-    empty_coord = client.post("/api/v1/coordinate")
+    empty_coord = client.post("/api/v1/coordinate", headers=admin_headers)
     assert empty_coord.status_code == 409
 
     s3_resp = _post_all_stores_with_imbalance(client, cfg, make_state_payload)
@@ -86,40 +104,44 @@ def test_full_coordination_and_dashboard_endpoints(
     transfer_id = s3_resp["transfers_out"][0]["transfer_id"]
 
     # S1 receives its incoming transfer notice on next poll or /coordinate already stored it
-    recs = client.get("/api/v1/recommendations")
+    recs = client.get("/api/v1/recommendations", headers=admin_headers)
     assert recs.status_code == 200
     assert len(recs.json()) >= 1
 
-    inv = client.get("/api/v1/inventory")
+    inv = client.get("/api/v1/inventory", headers=admin_headers)
     assert inv.status_code == 200
     assert len(inv.json()) == len(cfg.stores) * len(cfg.products)
 
-    metrics = client.get("/api/v1/metrics")
+    metrics = client.get("/api/v1/metrics", headers=admin_headers)
     assert metrics.status_code == 200
     assert len(metrics.json()) == len(cfg.stores) * len(cfg.products)
 
-    forecasts_all = client.get("/api/v1/forecasts")
+    forecasts_all = client.get("/api/v1/forecasts", headers=admin_headers)
     assert forecasts_all.status_code == 200
     assert len(forecasts_all.json()) == len(cfg.stores) * len(cfg.products)
 
-    forecasts_one = client.get("/api/v1/forecasts", params={"store_id": "S1", "product_id": "P01"})
+    forecasts_one = client.get(
+        "/api/v1/forecasts",
+        params={"store_id": "S1", "product_id": "P01"},
+        headers=admin_headers,
+    )
     assert forecasts_one.status_code == 200
     assert len(forecasts_one.json()) == 1
     assert len(forecasts_one.json()[0]["dates"]) == cfg.policy.forecast_horizon_days
 
-    alerts = client.get("/api/v1/alerts")
+    alerts = client.get("/api/v1/alerts", headers=admin_headers)
     assert alerts.status_code == 200
     assert len(alerts.json()) >= 1
 
-    transfers = client.get("/api/v1/transfers")
+    transfers = client.get("/api/v1/transfers", headers=admin_headers)
     assert transfers.status_code == 200
     assert len(transfers.json()) >= 1
 
-    rejected = client.get("/api/v1/rejected")
+    rejected = client.get("/api/v1/rejected", headers=admin_headers)
     assert rejected.status_code == 200
     assert isinstance(rejected.json(), list)
 
-    snapshot = client.get("/api/v1/snapshot")
+    snapshot = client.get("/api/v1/snapshot", headers=admin_headers)
     assert snapshot.status_code == 200
     snap_json = snapshot.json()
     assert snap_json["sim_day"] == 1
@@ -127,7 +149,7 @@ def test_full_coordination_and_dashboard_endpoints(
     assert len(snap_json["transfers"]) >= 1
 
     # Forced coordination round
-    forced = client.post("/api/v1/coordinate")
+    forced = client.post("/api/v1/coordinate", headers=admin_headers)
     assert forced.status_code == 200
     assert forced.json()["sim_day"] == 1
 
@@ -140,7 +162,7 @@ def test_full_coordination_and_dashboard_endpoints(
     assert recv_missing.status_code == 404
 
     # Reset state
-    reset = client.post("/api/v1/reset")
+    reset = client.post("/api/v1/reset", headers=admin_headers)
     assert reset.status_code == 200
     assert reset.json() == {"status": "reset"}
     assert client.get("/health").json()["stores_reporting"] == []
@@ -159,24 +181,40 @@ def test_api_key_authentication_enforced_when_configured(
     make_state_payload: Callable[..., dict],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("API_KEY", "top-secret")
+    monkeypatch.setenv("STORE_KEY_S1", "store-s1-secret")
+    monkeypatch.setenv("STORE_KEY_S2", "store-s2-secret")
+    monkeypatch.setenv("STORE_KEY_S3", "store-s3-secret")
+    monkeypatch.setenv("ADMIN_API_KEY", "admin-secret")
     payload = make_state_payload("S1")
 
     # Missing or wrong key -> 401 on protected POST routes
     assert client.post("/api/v1/state", json=payload).status_code == 401
     assert client.post("/api/v1/state", json=payload, headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.post("/api/v1/state", json=payload, headers={"X-API-Key": "store-s2-secret"}).status_code == 401
+    assert client.post("/api/v1/state", json=payload, headers={"X-API-Key": "admin-secret"}).status_code == 401
     assert client.post("/api/v1/coordinate").status_code == 401
+    assert client.post("/api/v1/coordinate", headers={"X-API-Key": "store-s1-secret"}).status_code == 401
     assert client.post("/api/v1/transfers/abc/received").status_code == 401
     assert client.post("/api/v1/reset").status_code == 401
+    assert client.post("/api/v1/reset", headers={"X-API-Key": "store-s1-secret"}).status_code == 401
 
-    # Correct key -> allowed
-    valid_headers = {"X-API-Key": "top-secret"}
-    s3_resp = _post_all_stores_with_imbalance(client, cfg, make_state_payload, headers=valid_headers)
-    tid = s3_resp["transfers_out"][0]["transfer_id"]
+    # Correct per-store keys -> allowed for own store
+    store_headers = {
+        "S1": {"X-API-Key": "store-s1-secret"},
+        "S2": {"X-API-Key": "store-s2-secret"},
+        "S3": {"X-API-Key": "store-s3-secret"},
+    }
+    admin_headers = {"X-API-Key": "admin-secret"}
+    s3_resp = _post_all_stores_with_imbalance(
+        client, cfg, make_state_payload, headers_by_store=store_headers
+    )
+    transfer = s3_resp["transfers_out"][0]
+    tid = transfer["transfer_id"]
+    receiver_headers = store_headers[transfer["to_store_id"]]
 
-    assert client.post("/api/v1/coordinate", headers=valid_headers).status_code == 200
-    assert client.post(f"/api/v1/transfers/{tid}/received", headers=valid_headers).status_code == 200
-    assert client.post("/api/v1/reset", headers=valid_headers).status_code == 200
+    assert client.post("/api/v1/coordinate", headers=admin_headers).status_code == 200
+    assert client.post(f"/api/v1/transfers/{tid}/received", headers=receiver_headers).status_code == 200
+    assert client.post("/api/v1/reset", headers=admin_headers).status_code == 200
 
     # Clean up state explicitly
     cloud_main.state.reset()

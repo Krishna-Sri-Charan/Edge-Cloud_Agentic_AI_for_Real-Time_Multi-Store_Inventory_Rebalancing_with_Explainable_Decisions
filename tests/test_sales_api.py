@@ -143,8 +143,9 @@ def test_sales_ingest_validation_and_auth(
     )
     assert nan_resp.status_code == 422
 
-    # Auth enforced when API_KEY is set
-    monkeypatch.setenv("API_KEY", "sales-secret")
+    # Per-store auth enforced when STORE_KEY_* is set
+    monkeypatch.setenv("STORE_KEY_S1", "sales-s1-secret")
+    monkeypatch.setenv("STORE_KEY_S2", "sales-s2-secret")
     payload = {
         "store_id": "S1",
         "events": [{"product_id": "P01", "date": "2025-07-01", "quantity": 7.0}],
@@ -152,6 +153,10 @@ def test_sales_ingest_validation_and_auth(
     assert client.post("/api/v1/sales", json=payload).status_code == 401
     assert client.post("/api/v1/sales", json=payload, headers={"X-API-Key": "wrong"}).status_code == 401
     assert (
-        client.post("/api/v1/sales", json=payload, headers={"X-API-Key": "sales-secret"}).status_code
+        client.post("/api/v1/sales", json=payload, headers={"X-API-Key": "sales-s2-secret"}).status_code
+        == 401
+    )
+    assert (
+        client.post("/api/v1/sales", json=payload, headers={"X-API-Key": "sales-s1-secret"}).status_code
         == 200
     )

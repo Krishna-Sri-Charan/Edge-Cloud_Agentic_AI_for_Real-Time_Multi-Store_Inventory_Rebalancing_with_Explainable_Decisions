@@ -19,8 +19,20 @@ services:
         value: "3.11.9"
       - key: CONFIG_PATH
         value: configs/config.yaml
-      - key: API_KEY
-        sync: false            # set this yourself in the Render dashboard
+      - key: ENVIRONMENT
+        value: production
+      - key: STORE_KEY_S1
+        sync: false            # generate with secrets.token_hex(32) in Render dashboard
+      - key: STORE_KEY_S2
+        sync: false
+      - key: STORE_KEY_S3
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false            # separate admin key for /coordinate, /reset, and read APIs
+      - key: CORS_ORIGINS
+        sync: false            # comma-separated origin allowlist; empty denies browser CORS
+      - key: MAX_REQUEST_BODY_BYTES
+        value: "1048576"
       - key: DATABASE_URL
         sync: false            # hosted PostgreSQL URL; leave unset for ephemeral in-memory mode
       - key: DB_AUTO_MIGRATE

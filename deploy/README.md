@@ -21,7 +21,7 @@ it just forecasts with a seasonal moving average and says so on `/health`.
 
 1. Push the repo to GitHub.
 2. Render -> **New +** -> **Blueprint** -> select the repo. It reads `deploy/render.yaml`.
-3. Set `API_KEY` in the dashboard if you want authentication (optional).
+3. In the Render dashboard, set `ENVIRONMENT=production`, distinct `STORE_KEY_S1`, `STORE_KEY_S2`, `STORE_KEY_S3`, a separate `ADMIN_API_KEY`, and optionally `CORS_ORIGINS` (comma-separated, never `*`). Generate each key with `python -c "import secrets; print(secrets.token_hex(32))"`. Remove any legacy `API_KEY`.
 4. Wait for the build, then check `https://<your-service>.onrender.com/health`.
 
 ## Option 2 - Railway / Heroku
@@ -36,26 +36,27 @@ uvicorn cloud_service.main:app --host 0.0.0.0 --port $PORT
 
 ```bash
 docker build -f deploy/Dockerfile -t inventory-cloud .
-docker run -p 8000:8000 -e API_KEY=secret123 inventory-cloud
+docker run -p 8000:8000 -e ENVIRONMENT=production -e STORE_KEY_S1=... -e STORE_KEY_S2=... -e STORE_KEY_S3=... -e ADMIN_API_KEY=... inventory-cloud
 ```
 
 ## Pointing your laptop at the deployed service
 
 ```bash
 export CLOUD_URL=https://your-service.onrender.com
-export API_KEY=secret123            # only if you set one
+export STORE_KEY_S1=<s1-secret>     # only the key for this store
+export ADMIN_API_KEY=<admin-secret> # for the dashboard and /coordinate or /reset
 python -m edge_service.main --store-id S1
 streamlit run dashboard/app.py
 ```
 
-Or put both values in `.env` and they are picked up automatically.
+Or put these values in `.env` and they are picked up automatically.
 
 ## Checks after deploying
 
 ```bash
-curl $CLOUD_URL/health          # forecaster_trained should be true
-curl $CLOUD_URL/api/v1/config   # stores and thresholds
-open  $CLOUD_URL/docs           # interactive API documentation
+curl $CLOUD_URL/health                                      # public; forecaster_trained should be true
+curl -H "X-API-Key: $ADMIN_API_KEY" $CLOUD_URL/api/v1/config # admin-protected when ADMIN_API_KEY is set
+open $CLOUD_URL/docs                                        # interactive API documentation
 ```
 
 ## Things that catch people out
@@ -63,7 +64,9 @@ open  $CLOUD_URL/docs           # interactive API documentation
 | Symptom | Cause |
 |---|---|
 | `forecaster_trained: false` | the `.joblib` was not committed - `.gitignore` needs the `!` exception, already included |
-| 401 on every edge tick | `API_KEY` set on the server but not in your local `.env` |
+| Cloud exits at startup in production | Missing `STORE_KEY_<id>`, missing `ADMIN_API_KEY`, wildcard `CORS_ORIGINS`, or legacy `API_KEY` still set |
+| 401 on every edge tick | `STORE_KEY_<id>` mismatch or edge still configured with legacy `API_KEY` |
+| 503 on `/coordinate` or `/reset` | `ADMIN_API_KEY` is not configured (admin endpoints fail closed) |
 | First request takes 30 s | free instance waking from sleep; harmless, the edge retries |
 | Coordinator never issues transfers | it waits for **all** stores to report - start all three edges |
 | Build fails on LightGBM | remove it from `requirements.txt`; the code falls back to scikit-learn |

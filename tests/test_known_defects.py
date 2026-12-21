@@ -1,4 +1,4 @@
-"""Regression tests for resolved defects (Q1-Q3) and remaining xfails (Q4-Q5)."""
+"""Regression tests for resolved quality defects (Q1-Q5)."""
 
 from __future__ import annotations
 
@@ -85,7 +85,6 @@ def test_q3_oversized_recent_sales_rejected(
     assert resp.status_code == 422
 
 
-@pytest.mark.xfail(strict=True, reason="Q4: CORS preflight currently returns allow-origin: *")
 def test_q4_cors_rejects_arbitrary_origin(client: TestClient) -> None:
     resp = client.options(
         "/api/v1/snapshot",
@@ -95,15 +94,14 @@ def test_q4_cors_rejects_arbitrary_origin(client: TestClient) -> None:
         },
     )
     assert resp.headers.get("access-control-allow-origin") != "*"
+    assert resp.headers.get("access-control-allow-origin") is None
 
 
-@pytest.mark.xfail(strict=True, reason="Q5: /api/v1/reset is unauthenticated when API_KEY is unset")
 def test_q5_reset_requires_auth_when_api_key_unset(client: TestClient) -> None:
     resp = client.post("/api/v1/reset")
     assert resp.status_code in (401, 403, 503)
 
 
-@pytest.mark.xfail(strict=True, reason="Q5: /api/v1/coordinate is unauthenticated when API_KEY is unset")
 def test_q5_coordinate_requires_auth_when_api_key_unset(client: TestClient) -> None:
     resp = client.post("/api/v1/coordinate")
     assert resp.status_code in (401, 403, 503)

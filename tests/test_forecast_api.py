@@ -297,20 +297,34 @@ def test_malformed_fields_and_date_overflow_rejected(client: TestClient) -> None
 def test_forecast_api_key_authentication(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    req = _sample_request()
+    req = _sample_request(store_id="S1")
 
-    # Unset API_KEY keeps demo behavior open.
+    # Unset keys keep demo behavior open.
     assert client.post("/api/v1/forecast", json=req).status_code == 200
 
-    # When API_KEY is set, missing or wrong key returns 401.
-    monkeypatch.setenv("API_KEY", "phase3-secret")
+    # When per-store and admin keys are set, enforce store binding or admin access.
+    monkeypatch.setenv("STORE_KEY_S1", "phase6-s1-secret")
+    monkeypatch.setenv("STORE_KEY_S2", "phase6-s2-secret")
+    monkeypatch.setenv("ADMIN_API_KEY", "phase6-admin-secret")
     assert client.post("/api/v1/forecast", json=req).status_code == 401
     assert (
         client.post("/api/v1/forecast", json=req, headers={"X-API-Key": "wrong"}).status_code == 401
     )
     assert (
         client.post(
-            "/api/v1/forecast", json=req, headers={"X-API-Key": "phase3-secret"}
+            "/api/v1/forecast", json=req, headers={"X-API-Key": "phase6-s2-secret"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/v1/forecast", json=req, headers={"X-API-Key": "phase6-s1-secret"}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/forecast", json=req, headers={"X-API-Key": "phase6-admin-secret"}
         ).status_code
         == 200
     )
