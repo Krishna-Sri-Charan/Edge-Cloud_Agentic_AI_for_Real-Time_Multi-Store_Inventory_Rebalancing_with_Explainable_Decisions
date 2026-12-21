@@ -12,7 +12,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Deque, Dict, List, Optional
+import math
+from typing import Deque, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -44,6 +45,30 @@ class ProductLocalState:
     units_sold_total: int = 0
     units_lost_total: int = 0
     stockout_days: int = 0
+
+
+@dataclass
+class ProductSnapshot:
+    """Serializable copy of one product's local ledger state."""
+    product_id: str
+    on_hand: int
+    recent_sales: List[float]
+    censored_days: List[bool]
+    units_lost_today: int = 0
+    units_sold_total: int = 0
+    units_lost_total: int = 0
+    stockout_days: int = 0
+
+
+@dataclass
+class InventorySnapshot:
+    """Serializable point-in-time snapshot of a store's LocalInventory."""
+    store_id: str
+    sim_day: int
+    current_date: date
+    holding_cost_accrued: float
+    products: List[ProductSnapshot]
+    shipments: List[Shipment]
 
 
 class LocalInventory:
@@ -209,3 +234,121 @@ class LocalInventory:
             "units_lost": sum(p.units_lost_total for p in self.products.values()),
             "holding_cost": round(self.holding_cost_accrued, 2),
         }
+
+    # ------------------------------------------------------------ persistence
+    def export_snapshot(self) -> InventorySnapshot:
+        """Return a detached, serializable copy of the current inventory ledger."""
+        return InventorySnapshot(
+            store_id=self.store_id,
+            sim_day=int(self.sim_day),
+            current_date=self.current_date,
+            holding_cost_accrued=float(self.holding_cost_accrued),
+            products=[
+                ProductSnapshot(
+                    product_id=p.product_id,
+                    on_hand=int(p.on_hand),
+                    recent_sales=[float(x) for x in p.recent_sales],
+                    censored_days=[bool(x) for x in p.censored_days],
+                    units_lost_today=int(p.units_lost_today),
+                    units_sold_total=int(p.units_sold_total),
+                    units_lost_total=int(p.units_lost_total),
+                    stockout_days=int(p.stockout_days),
+                )
+                for p in self.products.values()
+            ],
+            shipments=[
+                Shipment(
+                    arrival_day=int(s.arrival_day),
+                    product_id=s.product_id,
+                    quantity=int(s.quantity),
+                    source=s.source,
+                    reference=s.reference,
+                )
+                for s in self.shipments
+            ],
+        )
+
+    def restore_snapshot(
+        self,
+        snapshot: InventorySnapshot,
+        expected_product_ids: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Restore LocalInventory from a validated snapshot (preserving deque maxlen=60)."""
+        if snapshot.store_id != self.store_id:
+            raise ValueError(
+                f"Snapshot store_id '{snapshot.store_id}' does not match "
+                f"LocalInventory store_id '{self.store_id}'"
+            )
+        if snapshot.sim_day < 0:
+            raise ValueError(f"Snapshot sim_day must be >= 0, got {snapshot.sim_day}")
+        if not math.isfinite(snapshot.holding_cost_accrued) or snapshot.holding_cost_accrued < 0:
+            raise ValueError(
+                f"Snapshot holding_cost_accrued must be finite and >= 0, "
+                f"got {snapshot.holding_cost_accrued}"
+            )
+
+        required = set(expected_product_ids or self.products.keys())
+        by_id = {p.product_id: p for p in snapshot.products}
+        if len(by_id) != len(snapshot.products):
+            raise ValueError("Snapshot contains duplicate product_id entries")
+        missing = sorted(required - set(by_id.keys()))
+        if missing:
+            raise ValueError(f"Snapshot is missing configured product_id(s): {missing}")
+
+        restored_products: Dict[str, ProductLocalState] = {}
+        for product_id in self.cfg.product_ids:
+            ps = by_id[product_id]
+            if ps.on_hand < 0:
+                raise ValueError(
+                    f"Snapshot on_hand must be >= 0 for {product_id}, got {ps.on_hand}"
+                )
+            for label, val in (
+                ("units_lost_today", ps.units_lost_today),
+                ("units_sold_total", ps.units_sold_total),
+                ("units_lost_total", ps.units_lost_total),
+                ("stockout_days", ps.stockout_days),
+            ):
+                if val < 0:
+                    raise ValueError(f"Snapshot {label} must be >= 0 for {product_id}, got {val}")
+            sales_vals = [float(v) for v in ps.recent_sales]
+            if any(not math.isfinite(v) or v < 0 for v in sales_vals):
+                raise ValueError(
+                    f"Snapshot recent_sales contains invalid value for {product_id}"
+                )
+            restored_products[product_id] = ProductLocalState(
+                product_id=product_id,
+                on_hand=int(ps.on_hand),
+                recent_sales=deque(sales_vals[-60:], maxlen=60),
+                censored_days=deque([bool(c) for c in ps.censored_days][-60:], maxlen=60),
+                units_lost_today=int(ps.units_lost_today),
+                units_sold_total=int(ps.units_sold_total),
+                units_lost_total=int(ps.units_lost_total),
+                stockout_days=int(ps.stockout_days),
+            )
+
+        known_products = set(restored_products.keys())
+        restored_shipments: List[Shipment] = []
+        for s in snapshot.shipments:
+            if s.product_id not in known_products:
+                raise ValueError(f"Snapshot shipment references unknown product_id '{s.product_id}'")
+            if s.quantity <= 0:
+                raise ValueError(
+                    f"Snapshot shipment quantity must be > 0 for {s.product_id}, got {s.quantity}"
+                )
+            if s.source not in {"supplier", "transfer"}:
+                raise ValueError(f"Snapshot shipment has invalid source '{s.source}'")
+            restored_shipments.append(
+                Shipment(
+                    arrival_day=int(s.arrival_day),
+                    product_id=s.product_id,
+                    quantity=int(s.quantity),
+                    source=s.source,
+                    reference=str(s.reference),
+                )
+            )
+
+        self.sim_day = int(snapshot.sim_day)
+        self.current_date = snapshot.current_date
+        self.holding_cost_accrued = float(snapshot.holding_cost_accrued)
+        self.products = restored_products
+        self.shipments = restored_shipments

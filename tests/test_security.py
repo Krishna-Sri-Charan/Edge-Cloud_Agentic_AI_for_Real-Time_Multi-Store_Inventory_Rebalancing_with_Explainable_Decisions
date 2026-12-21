@@ -552,15 +552,18 @@ def test_edge_sends_only_its_own_store_key(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("STORE_KEY_S2", S2_KEY)
     monkeypatch.setenv("API_KEY", LEGACY_KEY)
 
-    node_s1 = EdgeNode("S1")
-    node_s2 = EdgeNode("S2")
+    node_s1 = EdgeNode("S1", persist=False)
+    node_s2 = EdgeNode("S2", persist=False)
     assert node_s1.session.headers["X-API-Key"] == S1_KEY
     assert node_s2.session.headers["X-API-Key"] == S2_KEY
 
     # Store without configured STORE_KEY_* must NOT fall back to legacy API_KEY.
     monkeypatch.delenv("STORE_KEY_S3", raising=False)
-    node_s3 = EdgeNode("S3")
+    node_s3 = EdgeNode("S3", persist=False)
     assert "X-API-Key" not in node_s3.session.headers
+    node_s1.close()
+    node_s2.close()
+    node_s3.close()
 
 
 def test_dashboard_uses_admin_api_key_not_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
