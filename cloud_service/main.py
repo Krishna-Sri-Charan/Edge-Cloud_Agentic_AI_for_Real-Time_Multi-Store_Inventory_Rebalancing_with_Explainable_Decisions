@@ -36,12 +36,24 @@ from sqlalchemy.exc import SQLAlchemyError
 from agents.coordinator_agent import CoordinatorAgent
 from agents.explainer import Explainer
 from agents.store_agent import StoreAgent
+from cloud_service.security import (
+    PreValidationStoreAuthMiddleware,
+    RequestBodySizeLimitMiddleware,
+    require_admin,
+    require_admin_read,
+    require_store_for_body,
+    require_store_or_admin_for_forecast,
+    validate_security_config,
+    verify_transfer_receiver,
+)
+from cloud_service.state_store import StateStoreProtocol, build_state_store
 from common.config import (
-    api_key,
+    cors_allowed_origins,
     database_url,
     db_auto_migrate,
     db_connect_timeout,
     load_config,
+    max_request_body_bytes,
 )
 from common.schemas import (
     Alert,
@@ -57,7 +69,6 @@ from common.schemas import (
     TransferRecommendation,
     utc_now,
 )
-from cloud_service.state_store import StateStoreProtocol, build_state_store
 from ml_models.forecaster import DemandForecaster
 
 # --------------------------------------------------------------------------- #
@@ -78,34 +89,6 @@ state: StateStoreProtocol = build_state_store(
 )
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    try:
-        yield
-    finally:
-        state.close()
-
-
-app = FastAPI(
-    title=cfg.meta.get("project_name", "Inventory Rebalancing Cloud"),
-    version="1.0.0",
-    description=(
-        "Cloud coordinator for edge-cloud agentic inventory rebalancing. "
-        "Edge nodes POST their state; the coordinator returns explainable transfers."
-    ),
-    lifespan=lifespan,
-)
-
-# The dashboard may run on a different port/host, so allow browser calls.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
 def _sanitize_non_finite(value):
     """Replace NaN/Infinity floats with strings so 422 JSON responses never 500."""
     if isinstance(value, float) and not math.isfinite(value):
@@ -119,29 +102,72 @@ def _sanitize_non_finite(value):
     return value
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """Return HTTP 422 cleanly even when rejected input contains NaN/Infinity."""
-    return JSONResponse(
-        status_code=422,
-        content={"detail": jsonable_encoder(_sanitize_non_finite(exc.errors()))},
+def require_transfer_receiver(
+    transfer_id: str,
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Authorize transfer receipt confirmation against current state store."""
+    verify_transfer_receiver(transfer_id, state.get_transfer, x_api_key)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_security_config(
+        cfg.store_ids,
+        max_body_default=cfg.cloud.max_request_body_bytes,
+    )
+    try:
+        yield
+    finally:
+        state.close()
+
+
+def create_app() -> FastAPI:
+    """Build and configure the FastAPI application instance."""
+    application = FastAPI(
+        title=cfg.meta.get("project_name", "Inventory Rebalancing Cloud"),
+        version="1.0.0",
+        description=(
+            "Cloud coordinator for edge-cloud agentic inventory rebalancing. "
+            "Edge nodes POST their state; the coordinator returns explainable transfers."
+        ),
+        lifespan=lifespan,
     )
 
-
-@app.exception_handler(SQLAlchemyError)
-async def database_exception_handler(request: Request, exc: SQLAlchemyError):
-    """Return HTTP 503 cleanly without leaking connection strings or SQL details."""
-    return JSONResponse(
-        status_code=503,
-        content={"detail": "Database temporarily unavailable"},
+    # Reject unauthenticated store/forecast POSTs before FastAPI JSON parsing.
+    application.add_middleware(PreValidationStoreAuthMiddleware)
+    # Limit request body size before auth/JSON parsing.
+    application.add_middleware(
+        RequestBodySizeLimitMiddleware,
+        max_bytes=max_request_body_bytes(cfg.cloud.max_request_body_bytes),
+    )
+    # Register CORSMiddleware outermost so allowed origins keep CORS headers on 413 responses.
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_allowed_origins(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-API-Key"],
     )
 
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        """Return HTTP 422 cleanly even when rejected input contains NaN/Infinity."""
+        return JSONResponse(
+            status_code=422,
+            content={"detail": jsonable_encoder(_sanitize_non_finite(exc.errors()))},
+        )
 
-def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
-    """No-op when API_KEY is empty (the default for a local demo)."""
-    expected = api_key()
-    if expected and x_api_key != expected:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+    @application.exception_handler(SQLAlchemyError)
+    async def database_exception_handler(request: Request, exc: SQLAlchemyError):
+        """Return HTTP 503 cleanly without leaking connection strings or SQL details."""
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database temporarily unavailable"},
+        )
+
+    register_routes(application)
+    return application
 
 
 # --------------------------------------------------------------------------- #
@@ -198,280 +224,298 @@ def maybe_coordinate(sim_day: int) -> Optional[CoordinationResult]:
 # --------------------------------------------------------------------------- #
 # Routes
 # --------------------------------------------------------------------------- #
-@app.get("/", tags=["meta"])
-def root():
-    return {
-        "service": cfg.meta.get("project_name"),
-        "status": "running",
-        "forecaster": forecaster.describe(),
-        "stores": cfg.store_ids,
-        "products": len(cfg.products),
-        "docs": "/docs",
-    }
+def register_routes(application: FastAPI) -> None:
+    """Attach all HTTP routes to the given FastAPI application instance."""
 
-
-@app.get("/health", tags=["meta"])
-def health():
-    return {
-        "status": "ok",
-        "uptime_seconds": round((utc_now() - state.started_at).total_seconds(), 1),
-        "sim_day": state.sim_day,
-        "stores_reporting": state.stores_reporting(),
-        "forecaster_trained": forecaster.is_trained,
-    }
-
-
-@app.get("/api/v1/config", tags=["meta"])
-def get_config():
-    """Config the dashboard needs to render thresholds and labels."""
-    return {
-        "stores": [{"id": s.id, "name": s.name} for s in cfg.stores],
-        "products": [{"id": p.id, "name": p.name, "category": p.category} for p in cfg.products],
-        "policy": cfg.policy.__dict__,
-        "costs": cfg.costs.__dict__,
-        "currency": cfg.meta.get("currency", "INR"),
-        "forecaster": forecaster.describe(),
-    }
-
-
-@app.post("/api/v1/state", response_model=StateUpdateResponse, tags=["edge"])
-def post_state(update: StoreStateUpdate, _: None = Depends(require_api_key)):
-    """
-    Edge -> Cloud heartbeat.
-
-    The edge node posts its inventory and recent sales; the cloud replies with
-    this store's metrics and any transfers it must ship out or expect to
-    receive. One round trip per tick keeps the protocol simple.
-    """
-    validate_store_update(update)
-    state.record_state(update)
-    metrics = evaluate_store(update)
-    state.record_metrics(update.store_id, metrics)
-
-    maybe_coordinate(update.sim_day)
-
-    pending = state.pop_transfers_for(update.store_id)
-    outgoing = [t for t in pending if t.from_store_id == update.store_id]
-    incoming = [t for t in pending if t.to_store_id == update.store_id]
-
-    return StateUpdateResponse(
-        store_id=update.store_id,
-        sim_day=update.sim_day,
-        metrics=metrics,
-        transfers_out=outgoing,
-        transfers_in=incoming,
-        message=(
-            f"{len(outgoing)} outgoing / {len(incoming)} incoming transfer(s); "
-            f"forecaster={forecaster.backend}"
-        ),
-    )
-
-
-@app.post(
-    "/api/v1/sales",
-    response_model=SalesIngestResponse,
-    tags=["edge"],
-    summary="Ingest daily sales events (idempotent upsert)",
-    responses={
-        400: {"description": "Unknown store_id"},
-        401: {"description": "Invalid or missing X-API-Key header"},
-        422: {"description": "Validation error or unknown product_id"},
-        503: {"description": "Database temporarily unavailable"},
-    },
-)
-def post_sales(req: SalesIngestRequest, _: None = Depends(require_api_key)):
-    """
-    Discrete daily sales-event ingestion endpoint (FR1.4 / D2).
-
-    Upserts each event keyed by ``(store_id, product_id, date)`` so retries
-    are safe and never duplicate historical observations.
-    """
-    if req.store_id not in store_agents:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown store '{req.store_id}'. Configured: {cfg.store_ids}",
-        )
-    known_products = set(cfg.product_ids)
-    unknown_products = sorted(
-        {ev.product_id for ev in req.events if ev.product_id not in known_products}
-    )
-    if unknown_products:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unknown product_id(s): {unknown_products}. Configured: {cfg.product_ids}",
-        )
-
-    upserted = state.upsert_sales(req.store_id, req.events)
-    return SalesIngestResponse(
-        store_id=req.store_id,
-        upserted=upserted,
-        message=f"Upserted {upserted} sales event(s) for {req.store_id}",
-    )
-
-
-@app.post("/api/v1/coordinate", response_model=CoordinationResult, tags=["cloud"])
-def force_coordinate(_: None = Depends(require_api_key)):
-    """Force a coordination round now (useful for a live demo button)."""
-    metrics = state.all_metrics()
-    if not metrics:
-        raise HTTPException(status_code=409, detail="No store has reported yet")
-    result = coordinator.coordinate(metrics, sim_day=state.sim_day)
-    state.register_result(result)
-    return result
-
-
-@app.get("/api/v1/inventory", tags=["dashboard"])
-def get_inventory():
-    """Current inventory per store and product."""
-    return [
-        {
-            "store_id": m.store_id,
-            "store_name": m.store_name,
-            "product_id": m.product_id,
-            "product_name": m.product_name,
-            "on_hand": m.on_hand,
-            "in_transit": m.in_transit,
-            "days_of_cover": m.days_of_cover,
-            "status": m.status.value,
+    @application.get("/", tags=["meta"])
+    def root():
+        return {
+            "service": cfg.meta.get("project_name"),
+            "status": "running",
+            "forecaster": forecaster.describe(),
+            "stores": cfg.store_ids,
+            "products": len(cfg.products),
+            "docs": "/docs",
         }
-        for m in state.all_metrics()
-    ]
 
+    @application.get("/health", tags=["meta"])
+    def health():
+        return {
+            "status": "ok",
+            "uptime_seconds": round((utc_now() - state.started_at).total_seconds(), 1),
+            "sim_day": state.sim_day,
+            "stores_reporting": state.stores_reporting(),
+            "forecaster_trained": forecaster.is_trained,
+        }
 
-@app.get("/api/v1/metrics", response_model=List[ProductMetrics], tags=["dashboard"])
-def get_metrics():
-    return state.all_metrics()
+    @application.get("/api/v1/config", tags=["meta"])
+    def get_config(_: None = Depends(require_admin_read)):
+        """Config the dashboard needs to render thresholds and labels."""
+        return {
+            "stores": [{"id": s.id, "name": s.name} for s in cfg.stores],
+            "products": [{"id": p.id, "name": p.name, "category": p.category} for p in cfg.products],
+            "policy": cfg.policy.__dict__,
+            "costs": cfg.costs.__dict__,
+            "currency": cfg.meta.get("currency", "INR"),
+            "forecaster": forecaster.describe(),
+        }
 
+    @application.post(
+        "/api/v1/state",
+        response_model=StateUpdateResponse,
+        tags=["edge"],
+        dependencies=[Depends(require_store_for_body)],
+    )
+    def post_state(update: StoreStateUpdate):
+        """
+        Edge -> Cloud heartbeat.
 
-@app.post(
-    "/api/v1/forecast",
-    response_model=ForecastResponse,
-    tags=["forecast"],
-    summary="Generate demand forecast from recent sales",
-    responses={
-        400: {"description": "Unknown store_id"},
-        401: {"description": "Invalid or missing X-API-Key header"},
-        422: {"description": "Validation error or unknown product_id"},
-    },
-)
-def post_forecast(req: ForecastRequest, _: None = Depends(require_api_key)):
-    """
-    Stateless demand inference endpoint (FR2.4).
+        The edge node posts its inventory and recent sales; the cloud replies with
+        this store's metrics and any transfers it must ship out or expect to
+        receive. One round trip per tick keeps the protocol simple.
+        """
+        validate_store_update(update)
+        state.record_state(update)
+        metrics = evaluate_store(update)
+        state.record_metrics(update.store_id, metrics)
 
-    Reuses the Store Agent's exact censoring and DemandForecaster path so
-    identical inputs always return identical forecast values.
-    """
-    agent = store_agents.get(req.store_id)
-    if agent is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown store '{req.store_id}'. Configured: {cfg.store_ids}",
+        maybe_coordinate(update.sim_day)
+
+        pending = state.pop_transfers_for(update.store_id)
+        outgoing = [t for t in pending if t.from_store_id == update.store_id]
+        incoming = [t for t in pending if t.to_store_id == update.store_id]
+
+        return StateUpdateResponse(
+            store_id=update.store_id,
+            sim_day=update.sim_day,
+            metrics=metrics,
+            transfers_out=outgoing,
+            transfers_in=incoming,
+            message=(
+                f"{len(outgoing)} outgoing / {len(incoming)} incoming transfer(s); "
+                f"forecaster={forecaster.backend}"
+            ),
         )
-    if req.product_id not in set(cfg.product_ids):
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unknown product_id '{req.product_id}'. Configured: {cfg.product_ids}",
+
+    @application.post(
+        "/api/v1/sales",
+        response_model=SalesIngestResponse,
+        tags=["edge"],
+        summary="Ingest daily sales events (idempotent upsert)",
+        dependencies=[Depends(require_store_for_body)],
+        responses={
+            400: {"description": "Unknown store_id"},
+            401: {"description": "Invalid or missing X-API-Key header"},
+            413: {"description": "Request body too large"},
+            422: {"description": "Validation error or unknown product_id"},
+            503: {"description": "Database temporarily unavailable"},
+        },
+    )
+    def post_sales(req: SalesIngestRequest):
+        """
+        Discrete daily sales-event ingestion endpoint (FR1.4 / D2).
+
+        Upserts each event keyed by ``(store_id, product_id, date)`` so retries
+        are safe and never duplicate historical observations.
+        """
+        if req.store_id not in store_agents:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown store '{req.store_id}'. Configured: {cfg.store_ids}",
+            )
+        known_products = set(cfg.product_ids)
+        unknown_products = sorted(
+            {ev.product_id for ev in req.events if ev.product_id not in known_products}
+        )
+        if unknown_products:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown product_id(s): {unknown_products}. Configured: {cfg.product_ids}",
+            )
+
+        upserted = state.upsert_sales(req.store_id, req.events)
+        return SalesIngestResponse(
+            store_id=req.store_id,
+            upserted=upserted,
+            message=f"Upserted {upserted} sales event(s) for {req.store_id}",
         )
 
-    values, corrected = agent.forecast_sales(
-        product_id=req.product_id,
-        recent_sales=req.recent_sales,
-        as_of=req.last_date,
-        horizon=req.horizon,
-        censored_days=req.censored_days,
+    @application.post(
+        "/api/v1/coordinate",
+        response_model=CoordinationResult,
+        tags=["cloud"],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            503: {"description": "ADMIN_API_KEY is not configured"},
+        },
     )
-    forecast_dates = [req.last_date + timedelta(days=i + 1) for i in range(len(values))]
-    decensor_applied = any(
-        corrected_val != observed_val
-        for corrected_val, observed_val in zip(corrected, req.recent_sales)
-    )
+    def force_coordinate(_: None = Depends(require_admin)):
+        """Force a coordination round now (useful for a live demo button)."""
+        metrics = state.all_metrics()
+        if not metrics:
+            raise HTTPException(status_code=409, detail="No store has reported yet")
+        result = coordinator.coordinate(metrics, sim_day=state.sim_day)
+        state.register_result(result)
+        return result
 
-    return ForecastResponse(
-        store_id=req.store_id,
-        product_id=req.product_id,
-        last_date=req.last_date,
-        horizon=req.horizon,
-        dates=forecast_dates,
-        forecast=values,
-        backend=forecaster.backend,
-        decensor_applied=decensor_applied,
-    )
-
-
-@app.get("/api/v1/forecasts", tags=["dashboard"])
-def get_forecasts(store_id: Optional[str] = None, product_id: Optional[str] = None):
-    """Forecast curves, optionally filtered, with real dates attached."""
-    out = []
-    for m in state.all_metrics():
-        if store_id and m.store_id != store_id:
-            continue
-        if product_id and m.product_id != product_id:
-            continue
-        update = state.get_state(m.store_id)
-        base = update.as_of_date if update else cfg.history_end_date
-        out.append(
+    @application.get("/api/v1/inventory", tags=["dashboard"])
+    def get_inventory(_: None = Depends(require_admin_read)):
+        """Current inventory per store and product."""
+        return [
             {
                 "store_id": m.store_id,
+                "store_name": m.store_name,
                 "product_id": m.product_id,
                 "product_name": m.product_name,
-                "dates": [str(base + timedelta(days=i + 1)) for i in range(len(m.forecast_daily))],
-                "forecast": m.forecast_daily,
-                "total": m.forecast_horizon_total,
+                "on_hand": m.on_hand,
+                "in_transit": m.in_transit,
+                "days_of_cover": m.days_of_cover,
+                "status": m.status.value,
             }
-        )
-    return out
+            for m in state.all_metrics()
+        ]
 
+    @application.get("/api/v1/metrics", response_model=List[ProductMetrics], tags=["dashboard"])
+    def get_metrics(_: None = Depends(require_admin_read)):
+        return state.all_metrics()
 
-@app.get("/api/v1/alerts", response_model=List[Alert], tags=["dashboard"])
-def get_alerts():
-    return state.current_alerts()
-
-
-@app.get("/api/v1/recommendations", response_model=List[TransferRecommendation], tags=["dashboard"])
-def get_recommendations():
-    """Transfers from the most recent coordination round."""
-    return state.last_result.transfers if state.last_result else []
-
-
-@app.get("/api/v1/transfers", response_model=List[TransferRecommendation], tags=["dashboard"])
-def get_transfer_log(limit: int = 50):
-    """Full transfer history, newest first."""
-    return state.recent_transfers(limit)
-
-
-@app.post("/api/v1/transfers/{transfer_id}/received", tags=["edge"])
-def mark_received(transfer_id: str, _: None = Depends(require_api_key)):
-    if not state.mark_received(transfer_id):
-        raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
-    return {"transfer_id": transfer_id, "status": "RECEIVED"}
-
-
-@app.get("/api/v1/rejected", tags=["dashboard"])
-def get_rejected():
-    """Transfers the coordinator considered but did not recommend, and why."""
-    return state.last_result.rejected if state.last_result else []
-
-
-@app.get("/api/v1/snapshot", response_model=Snapshot, tags=["dashboard"])
-def get_snapshot():
-    """Everything the dashboard needs, in one request."""
-    return Snapshot(
-        sim_day=state.sim_day,
-        stores_reporting=state.stores_reporting(),
-        forecaster=forecaster.describe(),
-        metrics=state.all_metrics(),
-        transfers=state.last_result.transfers if state.last_result else [],
-        alerts=state.current_alerts(),
-        kpis=state.kpis(),
-        transfer_log=state.recent_transfers(25),
+    @application.post(
+        "/api/v1/forecast",
+        response_model=ForecastResponse,
+        tags=["forecast"],
+        summary="Generate demand forecast from recent sales",
+        dependencies=[Depends(require_store_or_admin_for_forecast)],
+        responses={
+            400: {"description": "Unknown store_id"},
+            401: {"description": "Invalid or missing X-API-Key header"},
+            413: {"description": "Request body too large"},
+            422: {"description": "Validation error or unknown product_id"},
+        },
     )
+    def post_forecast(req: ForecastRequest):
+        """
+        Stateless demand inference endpoint (FR2.4).
+
+        Reuses the Store Agent's exact censoring and DemandForecaster path so
+        identical inputs always return identical forecast values.
+        """
+        agent = store_agents.get(req.store_id)
+        if agent is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown store '{req.store_id}'. Configured: {cfg.store_ids}",
+            )
+        if req.product_id not in set(cfg.product_ids):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown product_id '{req.product_id}'. Configured: {cfg.product_ids}",
+            )
+
+        values, corrected = agent.forecast_sales(
+            product_id=req.product_id,
+            recent_sales=req.recent_sales,
+            as_of=req.last_date,
+            horizon=req.horizon,
+            censored_days=req.censored_days,
+        )
+        forecast_dates = [req.last_date + timedelta(days=i + 1) for i in range(len(values))]
+        decensor_applied = any(
+            corrected_val != observed_val
+            for corrected_val, observed_val in zip(corrected, req.recent_sales)
+        )
+
+        return ForecastResponse(
+            store_id=req.store_id,
+            product_id=req.product_id,
+            last_date=req.last_date,
+            horizon=req.horizon,
+            dates=forecast_dates,
+            forecast=values,
+            backend=forecaster.backend,
+            decensor_applied=decensor_applied,
+        )
+
+    @application.get("/api/v1/forecasts", tags=["dashboard"])
+    def get_forecasts(
+        store_id: Optional[str] = None,
+        product_id: Optional[str] = None,
+        _: None = Depends(require_admin_read),
+    ):
+        """Forecast curves, optionally filtered, with real dates attached."""
+        out = []
+        for m in state.all_metrics():
+            if store_id and m.store_id != store_id:
+                continue
+            if product_id and m.product_id != product_id:
+                continue
+            update = state.get_state(m.store_id)
+            base = update.as_of_date if update else cfg.history_end_date
+            out.append(
+                {
+                    "store_id": m.store_id,
+                    "product_id": m.product_id,
+                    "product_name": m.product_name,
+                    "dates": [str(base + timedelta(days=i + 1)) for i in range(len(m.forecast_daily))],
+                    "forecast": m.forecast_daily,
+                    "total": m.forecast_horizon_total,
+                }
+            )
+        return out
+
+    @application.get("/api/v1/alerts", response_model=List[Alert], tags=["dashboard"])
+    def get_alerts(_: None = Depends(require_admin_read)):
+        return state.current_alerts()
+
+    @application.get("/api/v1/recommendations", response_model=List[TransferRecommendation], tags=["dashboard"])
+    def get_recommendations(_: None = Depends(require_admin_read)):
+        """Transfers from the most recent coordination round."""
+        return state.last_result.transfers if state.last_result else []
+
+    @application.get("/api/v1/transfers", response_model=List[TransferRecommendation], tags=["dashboard"])
+    def get_transfer_log(limit: int = 50, _: None = Depends(require_admin_read)):
+        """Full transfer history, newest first."""
+        return state.recent_transfers(limit)
+
+    @application.post("/api/v1/transfers/{transfer_id}/received", tags=["edge"])
+    def mark_received(transfer_id: str, _: None = Depends(require_transfer_receiver)):
+        if not state.mark_received(transfer_id):
+            raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+        return {"transfer_id": transfer_id, "status": "RECEIVED"}
+
+    @application.get("/api/v1/rejected", tags=["dashboard"])
+    def get_rejected(_: None = Depends(require_admin_read)):
+        """Transfers the coordinator considered but did not recommend, and why."""
+        return state.last_result.rejected if state.last_result else []
+
+    @application.get("/api/v1/snapshot", response_model=Snapshot, tags=["dashboard"])
+    def get_snapshot(_: None = Depends(require_admin_read)):
+        """Everything the dashboard needs, in one request."""
+        return Snapshot(
+            sim_day=state.sim_day,
+            stores_reporting=state.stores_reporting(),
+            forecaster=forecaster.describe(),
+            metrics=state.all_metrics(),
+            transfers=state.last_result.transfers if state.last_result else [],
+            alerts=state.current_alerts(),
+            kpis=state.kpis(),
+            transfer_log=state.recent_transfers(25),
+        )
+
+    @application.post(
+        "/api/v1/reset",
+        tags=["cloud"],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            503: {"description": "ADMIN_API_KEY is not configured"},
+        },
+    )
+    def reset(_: None = Depends(require_admin)):
+        """Wipe cloud state - handy between demo runs."""
+        state.reset()
+        return {"status": "reset"}
 
 
-@app.post("/api/v1/reset", tags=["cloud"])
-def reset(_: None = Depends(require_api_key)):
-    """Wipe cloud state - handy between demo runs."""
-    state.reset()
-    return {"status": "reset"}
+app = create_app()
 
 
 if __name__ == "__main__":

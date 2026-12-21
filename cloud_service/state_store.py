@@ -88,6 +88,7 @@ class StateStoreProtocol(Protocol):
         coordinate_fn: Callable[[List[ProductMetrics]], CoordinationResult],
     ) -> Optional[CoordinationResult]: ...
     def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]: ...
+    def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]: ...
     def mark_received(self, transfer_id: str) -> bool: ...
     def recent_transfers(self, limit: int = 50) -> List[TransferRecommendation]: ...
     def current_alerts(self) -> List[Alert]: ...
@@ -252,6 +253,10 @@ class InMemoryStateStore:
                 if t.status == "PENDING":
                     t.status = "DISPATCHED"
             return found
+
+    def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]:
+        with self._lock:
+            return self.transfer_log.get(transfer_id)
 
     def mark_received(self, transfer_id: str) -> bool:
         with self._lock:
@@ -739,6 +744,21 @@ class SqlStateStore:
                         )
                     out.append(rec)
                 return out
+
+    def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]:
+        with self._engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(transfers.c.status, transfers.c.payload).where(
+                        transfers.c.transfer_id == transfer_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                return None
+            return self._hydrate_transfer(row["payload"], row["status"])
 
     def mark_received(self, transfer_id: str) -> bool:
         with self._lock:

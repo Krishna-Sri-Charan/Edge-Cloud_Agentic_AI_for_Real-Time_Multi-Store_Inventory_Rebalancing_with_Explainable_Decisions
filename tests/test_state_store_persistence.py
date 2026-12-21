@@ -432,6 +432,28 @@ def test_in_memory_and_sql_store_contract_parity(tmp_path: Path) -> None:
         sql.close()
 
 
+def test_get_transfer_in_memory_and_sql(tmp_path: Path) -> None:
+    mem = InMemoryStateStore()
+    assert mem.get_transfer("MISSING") is None
+    mem.register_result(_make_result(sim_day=1, transfers=[_make_transfer("MEM-1")]))
+    found_mem = mem.get_transfer("MEM-1")
+    assert found_mem is not None
+    assert found_mem.transfer_id == "MEM-1"
+    assert found_mem.to_store_id == "S1"
+
+    url = f"sqlite:///{(tmp_path / 'get_transfer.db').as_posix()}"
+    sql = build_state_store(url, auto_migrate=True)
+    try:
+        assert sql.get_transfer("MISSING") is None
+        sql.register_result(_make_result(sim_day=1, transfers=[_make_transfer("SQL-1")]))
+        found_sql = sql.get_transfer("SQL-1")
+        assert found_sql is not None
+        assert found_sql.transfer_id == "SQL-1"
+        assert found_sql.to_store_id == "S1"
+    finally:
+        sql.close()
+
+
 def test_database_error_returns_503_without_leaking_credentials(
     client: TestClient,
     make_state_payload: Callable[..., dict],

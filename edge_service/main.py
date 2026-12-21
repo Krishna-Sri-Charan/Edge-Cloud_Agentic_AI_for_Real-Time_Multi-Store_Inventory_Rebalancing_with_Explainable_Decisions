@@ -30,7 +30,13 @@ from typing import Optional
 import pandas as pd
 import requests
 
-from common.config import DATA_DIR, api_key, cloud_base_url, load_config, load_dotenv_if_present
+from common.config import (
+    DATA_DIR,
+    cloud_base_url,
+    load_config,
+    load_dotenv_if_present,
+    store_api_key,
+)
 from common.schemas import StoreStateUpdate
 from edge_service.local_state import LocalInventory
 from simulation.demand_model import DemandModel
@@ -48,8 +54,9 @@ class EdgeNode:
         self.store = self.cfg.store(store_id)
         self.cloud_url = (cloud_url or cloud_base_url(self.cfg)).rstrip("/")
         self.session = requests.Session()
-        if api_key():
-            self.session.headers["X-API-Key"] = api_key()
+        edge_key = store_api_key(store_id)
+        if edge_key:
+            self.session.headers["X-API-Key"] = edge_key
 
         self.demand_model = DemandModel(self.cfg)
         history = self._load_history()

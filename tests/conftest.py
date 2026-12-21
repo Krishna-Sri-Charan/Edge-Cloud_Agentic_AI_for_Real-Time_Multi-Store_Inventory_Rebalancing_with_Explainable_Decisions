@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import os
 from typing import Callable, List
 
 import pytest
@@ -29,7 +30,14 @@ def forecaster(cfg: AppConfig) -> DemandForecaster:
 
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch):
-    """Isolated FastAPI TestClient with empty API_KEY and clean StateStore."""
+    """Isolated FastAPI TestClient in unkeyed development mode with clean StateStore."""
+    for env_name in list(os.environ):
+        if env_name.startswith("STORE_KEY_"):
+            monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    monkeypatch.delenv("MAX_REQUEST_BODY_BYTES", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setenv("API_KEY", "")
     monkeypatch.setattr(common_config, "load_dotenv_if_present", lambda: None)
     cloud_main.state.reset()
