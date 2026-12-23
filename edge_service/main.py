@@ -23,6 +23,7 @@ queues offline events, and retries on later ticks.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import random
 import sys
@@ -39,8 +40,11 @@ from common.config import (
     edge_persist_ledger,
     load_config,
     load_dotenv_if_present,
+    log_format,
+    log_level,
     store_api_key,
 )
+from common.logging_config import configure_logging
 from common.schemas import ProductMetrics, StockStatus, StoreStateUpdate
 from edge_service.ledger_store import (
     AppliedTransferRecord,
@@ -57,6 +61,7 @@ from ml_models.forecaster import DemandForecaster
 STATUS_MARK = {"SHORTAGE": "!!", "LOW": "! ", "HEALTHY": "  ", "EXCESS": "++"}
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 UNAUTHORIZED_TRANSFER_STATUSES = frozenset({"PROPOSED", "REJECTED", "EXPIRED"})
+logger = logging.getLogger("edge_service.main")
 
 
 def _safe_error_detail(response: Optional[requests.Response]) -> str:
@@ -167,11 +172,21 @@ class EdgeNode:
                     self.last_synced_day = stored.counters.last_synced_day
                     self.local_alerts = ledger.load_local_alerts()
                     self.resumed_from_ledger = True
-                    print(
-                        f"[{self.store_id}] resumed ledger '{self.ledger_path}' at "
-                        f"day {self.inventory.sim_day} ({self.inventory.current_date}) | "
-                        f"on hand {self.inventory.summary()['on_hand']} | "
-                        f"in transit {self.inventory.summary()['in_transit']}"
+                    logger.info(
+                        "[%s] resumed ledger '%s' at day %d (%s) | on hand %s | in transit %s",
+                        self.store_id,
+                        self.ledger_path,
+                        self.inventory.sim_day,
+                        self.inventory.current_date,
+                        self.inventory.summary()["on_hand"],
+                        self.inventory.summary()["in_transit"],
+                        extra={
+                            "event": "ledger_resumed",
+                            "fields": {
+                                "store_id": self.store_id,
+                                "sim_day": self.inventory.sim_day,
+                            },
+                        },
                     )
                 self.ledger = ledger
             except Exception:
@@ -356,14 +371,35 @@ class EdgeNode:
             )
 
         if status is not None and status not in RETRYABLE_HTTP_STATUSES:
-            print(
-                f"[{self.store_id}] cloud rejected state ({error}) - "
-                f"trading locally, check config/credentials. Offline ticks: {self.offline_ticks}"
+            logger.error(
+                "[%s] cloud rejected state (%s) - trading locally, check config/credentials. "
+                "Offline ticks: %d",
+                self.store_id,
+                error,
+                self.offline_ticks,
+                extra={
+                    "event": "state_rejected",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "status_code": status,
+                        "offline_ticks": self.offline_ticks,
+                    },
+                },
             )
         else:
-            print(
-                f"[{self.store_id}] cloud unreachable ({error}) - "
-                f"trading locally, will retry. Offline ticks: {self.offline_ticks}"
+            logger.warning(
+                "[%s] cloud unreachable (%s) - trading locally, will retry. Offline ticks: %d",
+                self.store_id,
+                error,
+                self.offline_ticks,
+                extra={
+                    "event": "cloud_unreachable",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "status_code": status,
+                        "offline_ticks": self.offline_ticks,
+                    },
+                },
             )
         return None
 
@@ -383,10 +419,21 @@ class EdgeNode:
             tid = str(transfer["transfer_id"])
             status = str(transfer.get("status", "")).upper()
             if status in UNAUTHORIZED_TRANSFER_STATUSES:
-                print(f"[{self.store_id}] SKIP unapproved outgoing transfer {tid} (status={status})")
+                logger.warning(
+                    "[%s] SKIP unapproved outgoing transfer %s (status=%s)",
+                    self.store_id,
+                    tid,
+                    status,
+                    extra={"event": "transfer_skipped", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "OUT", "status": status}},
+                )
                 continue
             if self._has_applied_transfer(tid):
-                print(f"[{self.store_id}] SKIP duplicate outgoing transfer {tid}")
+                logger.info(
+                    "[%s] SKIP duplicate outgoing transfer %s",
+                    self.store_id,
+                    tid,
+                    extra={"event": "transfer_duplicate", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "OUT"}},
+                )
                 continue
             pid = transfer["product_id"]
             qty = int(transfer["quantity"])
@@ -408,19 +455,35 @@ class EdgeNode:
                 )
             self._applied_transfer_ids.add(tid)
             note = "" if shipped == qty else f" (only {shipped} available)"
-            print(
-                f"[{self.store_id}] SHIP  {shipped:>3} x {pid} "
-                f"-> {transfer['to_store_id']}{note}"
+            logger.info(
+                "[%s] SHIP  %3d x %s -> %s%s",
+                self.store_id,
+                shipped,
+                pid,
+                transfer["to_store_id"],
+                note,
+                extra={"event": "transfer_dispatched", "fields": {"store_id": self.store_id, "transfer_id": tid, "product_id": pid, "qty": shipped}},
             )
 
         for transfer in response.get("transfers_in", []):
             tid = str(transfer["transfer_id"])
             status = str(transfer.get("status", "")).upper()
             if status in UNAUTHORIZED_TRANSFER_STATUSES:
-                print(f"[{self.store_id}] SKIP unapproved incoming transfer {tid} (status={status})")
+                logger.warning(
+                    "[%s] SKIP unapproved incoming transfer %s (status=%s)",
+                    self.store_id,
+                    tid,
+                    status,
+                    extra={"event": "transfer_skipped", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "IN", "status": status}},
+                )
                 continue
             if self._has_applied_transfer(tid):
-                print(f"[{self.store_id}] SKIP duplicate incoming transfer {tid}")
+                logger.info(
+                    "[%s] SKIP duplicate incoming transfer %s",
+                    self.store_id,
+                    tid,
+                    extra={"event": "transfer_duplicate", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "IN"}},
+                )
                 continue
             pid = transfer["product_id"]
             qty = int(transfer["quantity"])
@@ -441,12 +504,17 @@ class EdgeNode:
                     self._counters(),
                 )
             self._applied_transfer_ids.add(tid)
-            print(
-                f"[{self.store_id}] EXPECT{qty:>3} x {pid} "
-                f"<- {transfer['from_store_id']} (arrives in {lead} day(s))"
+            logger.info(
+                "[%s] EXPECT%3d x %s <- %s (arrives in %d day(s))",
+                self.store_id,
+                qty,
+                pid,
+                transfer["from_store_id"],
+                lead,
+                extra={"event": "transfer_expected", "fields": {"store_id": self.store_id, "transfer_id": tid, "product_id": pid, "qty": qty}},
             )
             for line in transfer.get("explanation", [])[:2]:
-                print(f"[{self.store_id}]        why: {line}")
+                logger.info("[%s]        why: %s", self.store_id, line)
 
     def flush_outbox(self, limit: int = 20) -> int:
         """Drain queued receipt confirmations and offline sales events idempotently."""
@@ -475,11 +543,22 @@ class EdgeNode:
                 self.ledger.mark_outbox_sent(item.event_id)
                 return True, False
             if status == 404:
-                print(f"[{self.store_id}] dropping receipt confirm for unknown transfer {tid}")
+                logger.warning(
+                    "[%s] dropping receipt confirm for unknown transfer %s",
+                    self.store_id,
+                    tid,
+                    extra={"event": "receipt_confirm_dropped", "fields": {"store_id": self.store_id, "transfer_id": tid}},
+                )
                 self.ledger.mark_outbox_sent(item.event_id)
                 return False, False
             self.ledger.mark_outbox_failed(item.event_id, error)
-            print(f"[{self.store_id}] receipt confirm deferred for {tid} ({error})")
+            logger.warning(
+                "[%s] receipt confirm deferred for %s (%s)",
+                self.store_id,
+                tid,
+                error,
+                extra={"event": "receipt_confirm_deferred", "fields": {"store_id": self.store_id, "transfer_id": tid}},
+            )
             stop = status is None or status in RETRYABLE_HTTP_STATUSES or status in {401, 403}
             return False, stop
 
@@ -494,7 +573,12 @@ class EdgeNode:
                 self.ledger.mark_outbox_sent(item.event_id)
                 return True, False
             self.ledger.mark_outbox_failed(item.event_id, error)
-            print(f"[{self.store_id}] sales replay deferred ({error})")
+            logger.warning(
+                "[%s] sales replay deferred (%s)",
+                self.store_id,
+                error,
+                extra={"event": "sales_replay_deferred", "fields": {"store_id": self.store_id}},
+            )
             stop = status is None or status in RETRYABLE_HTTP_STATUSES or status in {401, 403}
             return False, stop
 
@@ -508,7 +592,13 @@ class EdgeNode:
             f"/api/v1/transfers/{transfer_id}/received",
         )
         if response is None or not (200 <= response.status_code < 300):
-            print(f"[{self.store_id}] receipt confirm failed for {transfer_id} ({error})")
+            logger.warning(
+                "[%s] receipt confirm failed for %s (%s)",
+                self.store_id,
+                transfer_id,
+                error,
+                extra={"event": "receipt_confirm_failed", "fields": {"store_id": self.store_id, "transfer_id": transfer_id}},
+            )
 
     # ------------------------------------------------------------------- tick
     def tick(self) -> None:
@@ -517,9 +607,13 @@ class EdgeNode:
         arrived = self.inventory.receive_arrivals()
         receipt_outbox: List[OutboxItem] = []
         for shipment in arrived:
-            print(
-                f"[{self.store_id}] RECV  {shipment.quantity:>3} x {shipment.product_id} "
-                f"({shipment.source})"
+            logger.info(
+                "[%s] RECV  %3d x %s (%s)",
+                self.store_id,
+                shipment.quantity,
+                shipment.product_id,
+                shipment.source,
+                extra={"event": "shipment_received", "fields": {"store_id": self.store_id, "product_id": shipment.product_id, "qty": shipment.quantity, "source": shipment.source}},
             )
             if shipment.source == "transfer" and shipment.reference:
                 if self.ledger is not None:
@@ -558,11 +652,29 @@ class EdgeNode:
             f"({self.inventory.current_date}) | on hand {summary['on_hand']:>5} "
             f"| in transit {summary['in_transit']:>4} | lost today {total_lost:>3}"
         )
-        print(header)
+        logger.info(
+            header,
+            extra={
+                "event": "edge_tick",
+                "fields": {
+                    "store_id": self.store_id,
+                    "sim_day": self.inventory.sim_day,
+                    "on_hand": summary["on_hand"],
+                    "in_transit": summary["in_transit"],
+                    "lost_today": total_lost,
+                },
+            },
+        )
 
         if orders:
             units = sum(q for _, q in orders)
-            print(f"[{self.store_id}] SUPPLIER order placed: {len(orders)} lines, {units} units")
+            logger.info(
+                "[%s] SUPPLIER order placed: %d lines, %d units",
+                self.store_id,
+                len(orders),
+                units,
+                extra={"event": "supplier_order", "fields": {"store_id": self.store_id, "lines": len(orders), "units": units}},
+            )
 
         if response:
             self.apply_transfers(response)
@@ -578,10 +690,14 @@ class EdgeNode:
             if m["status"] in ("HEALTHY", "EXCESS"):
                 continue
             mark = STATUS_MARK.get(m["status"], "  ")
-            print(
-                f"[{self.store_id}] {mark} {m['product_name'][:22]:<22} "
-                f"stock {m['on_hand']:>4} | cover {m['days_of_cover']:>5.1f}d "
-                f"| risk {m['stockout_risk']}"
+            logger.info(
+                "[%s] %s %-22s stock %4d | cover %5.1fd | risk %s",
+                self.store_id,
+                mark,
+                m["product_name"][:22],
+                m["on_hand"],
+                m["days_of_cover"],
+                m["stockout_risk"],
             )
 
     def _print_local_alerts(self, top: int = 3) -> None:
@@ -591,32 +707,41 @@ class EdgeNode:
             key=lambda a: float(a["days_of_cover"]),
         )
         for alert in shortages[:top]:
-            print(
-                f"[{self.store_id}] [LOCAL] !! {str(alert['product_name'])[:22]:<22} "
-                f"stock {int(alert['on_hand']):>4} | cover {float(alert['days_of_cover']):>5.1f}d "
-                f"| risk {alert['stockout_risk']}"
+            logger.warning(
+                "[%s] [LOCAL] !! %-22s stock %4d | cover %5.1fd | risk %s",
+                self.store_id,
+                str(alert["product_name"])[:22],
+                int(alert["on_hand"]),
+                float(alert["days_of_cover"]),
+                alert["stockout_risk"],
+                extra={"event": "local_shortage_alert", "fields": {"store_id": self.store_id, "product_id": alert.get("product_id")}},
             )
 
     # ------------------------------------------------------------------- loop
     def run(self, days: int, tick_seconds: float) -> None:
-        print("=" * 78)
-        print(f"EDGE NODE  {self.store_id} - {self.store.name}")
-        print(f"cloud      {self.cloud_url}")
-        print(f"source     {self.sales_source.describe()}")
-        print(f"ledger     {self.ledger_path if self.ledger is not None else 'disabled (in-memory)'}")
-        print(f"schedule   {days} simulated days, {tick_seconds}s per day")
-        print(
-            f"start date {self.inventory.current_date} | day {self.inventory.sim_day} | "
-            f"stock {self.inventory.summary()['on_hand']} units"
+        logger.info("=" * 78)
+        logger.info("EDGE NODE  %s - %s", self.store_id, self.store.name)
+        logger.info("cloud      %s", self.cloud_url)
+        logger.info("source     %s", self.sales_source.describe())
+        logger.info(
+            "ledger     %s",
+            self.ledger_path if self.ledger is not None else "disabled (in-memory)",
         )
-        print("=" * 78)
+        logger.info("schedule   %d simulated days, %ss per day", days, tick_seconds)
+        logger.info(
+            "start date %s | day %d | stock %s units",
+            self.inventory.current_date,
+            self.inventory.sim_day,
+            self.inventory.summary()["on_hand"],
+        )
+        logger.info("=" * 78)
 
         try:
             for _ in range(days):
                 self.tick()
                 time.sleep(tick_seconds)
         except KeyboardInterrupt:
-            print(f"\n[{self.store_id}] stopped by user")
+            logger.info("[%s] stopped by user", self.store_id)
         finally:
             self.print_report()
             self.close()
@@ -625,16 +750,16 @@ class EdgeNode:
         summary = self.inventory.summary()
         served = summary["units_sold"] + summary["units_lost"]
         fill_rate = 100.0 * summary["units_sold"] / served if served else 100.0
-        print("-" * 78)
-        print(f"[{self.store_id}] FINAL after {self.inventory.sim_day} days")
-        print(f"  units sold         : {summary['units_sold']:.0f}")
-        print(f"  units lost         : {summary['units_lost']:.0f}")
-        print(f"  fill rate          : {fill_rate:.2f}%")
-        print(f"  holding cost       : {summary['holding_cost']:.0f}")
-        print(f"  transfers received : {self.transfers_in} ({self.units_in} units)")
-        print(f"  transfers shipped  : {self.transfers_out} ({self.units_out} units)")
-        print(f"  offline ticks      : {self.offline_ticks}")
-        print("-" * 78)
+        logger.info("-" * 78)
+        logger.info("[%s] FINAL after %d days", self.store_id, self.inventory.sim_day)
+        logger.info("  units sold         : %.0f", summary["units_sold"])
+        logger.info("  units lost         : %.0f", summary["units_lost"])
+        logger.info("  fill rate          : %.2f%%", fill_rate)
+        logger.info("  holding cost       : %.0f", summary["holding_cost"])
+        logger.info("  transfers received : %d (%d units)", self.transfers_in, self.units_in)
+        logger.info("  transfers shipped  : %d (%d units)", self.transfers_out, self.units_out)
+        logger.info("  offline ticks      : %d", self.offline_ticks)
+        logger.info("-" * 78)
 
     def close(self) -> None:
         """Close SQLite ledger handle and owned HTTP session cleanly (Windows-safe)."""
@@ -665,6 +790,11 @@ def main() -> None:
     args = parser.parse_args()
 
     load_dotenv_if_present()
+    configure_logging(
+        level=log_level(),
+        log_format=log_format(),
+        service_name=f"edge_{args.store_id}",
+    )
     persist = False if args.no_persist else None
     node = EdgeNode(
         args.store_id,

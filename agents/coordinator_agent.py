@@ -39,6 +39,7 @@ hand, which is worth more than 1% when the goal is a system people will trust.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import date
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -180,7 +181,10 @@ class CoordinatorAgent:
         try:
             from scipy.optimize import linprog
         except ImportError:
-            print("[coordinator] scipy not installed - falling back to greedy matching")
+            logging.getLogger("agents.coordinator").warning(
+                "scipy not installed - falling back to greedy matching",
+                extra={"event": "coordinator_lp_fallback"},
+            )
             return [(d, r, None) for r in receivers for d in donors]
 
         n_d, n_r = len(donors), len(receivers)
@@ -221,7 +225,11 @@ class CoordinatorAgent:
             method="highs",
         )
         if not result.success:
-            print(f"[coordinator] LP did not solve ({result.message}) - using greedy")
+            logging.getLogger("agents.coordinator").warning(
+                "LP did not solve (%s) - using greedy matching",
+                result.message,
+                extra={"event": "coordinator_lp_fallback"},
+            )
             return [(d, r, None) for r in receivers for d in donors]
 
         plan = []

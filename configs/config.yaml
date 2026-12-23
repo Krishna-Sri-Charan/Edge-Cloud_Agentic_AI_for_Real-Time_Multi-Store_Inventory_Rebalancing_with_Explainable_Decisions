@@ -162,6 +162,8 @@ cloud:
   base_url: "http://127.0.0.1:8000"
   coordinate_on_every_update: true
   max_sim_day: 3650             # 10 simulated years; rejects bogus/timestamp values
+  stale_store_seconds: 60       # heartbeat age threshold before /health/detailed flags STALE
+  log_level: "INFO"             # DEBUG | INFO | WARNING | ERROR | CRITICAL
 
 dashboard:
   refresh_seconds: 5

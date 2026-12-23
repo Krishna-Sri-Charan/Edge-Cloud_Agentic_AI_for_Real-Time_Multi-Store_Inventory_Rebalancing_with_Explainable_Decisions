@@ -593,6 +593,21 @@ def test_dashboard_apptest_conflict_refresh_and_history_status_transition(
     state: Dict[str, object] = {"get_calls": 0, "resolved": False}
 
     def _get(url, headers=None, timeout=None):
+        if "/api/v1/health/detailed" in str(url):
+            return _FakeHttpResponse(
+                200,
+                {
+                    "status": "ok",
+                    "stale_threshold_seconds": 60,
+                    "database_ok": True,
+                    "pending_approvals_count": 0 if state["resolved"] else 1,
+                    "stores": [
+                        {"store_id": "S1", "status": "OK", "last_seen_seconds_ago": 2.0},
+                        {"store_id": "S2", "status": "OK", "last_seen_seconds_ago": 2.0},
+                        {"store_id": "S3", "status": "OK", "last_seen_seconds_ago": 2.0},
+                    ],
+                },
+            )
         state["get_calls"] += 1
         if not state["resolved"]:
             return _FakeHttpResponse(

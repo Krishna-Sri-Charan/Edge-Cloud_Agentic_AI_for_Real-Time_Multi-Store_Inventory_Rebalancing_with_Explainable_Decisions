@@ -274,7 +274,7 @@ def test_offline_outage_queues_receipt_and_sales_then_recovers(tmp_path: Path) -
 
 
 def test_retry_backoff_classifies_transient_vs_permanent_and_redacts_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     secret_key = "super-secret-s1-key-xyz"
     monkeypatch.setattr(common_config, "load_dotenv_if_present", lambda: None)
@@ -324,13 +324,13 @@ def test_retry_backoff_classifies_transient_vs_permanent_and_redacts_key(
         assert attempts_401["count"] == 1
         assert sleeps_401 == []
 
-    captured = capsys.readouterr().out
+    captured = caplog.text
     assert "HTTP 401" in captured
     assert secret_key not in captured
 
 
 def test_hybrid_local_store_agent_flags_shortage_offline(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     def always_down(method, url, data, json_body, timeout):
         raise requests.Timeout("timeout")
@@ -352,7 +352,7 @@ def test_hybrid_local_store_agent_flags_shortage_offline(
         node.tick()
         shortage_ids = [a["product_id"] for a in node.local_alerts if a["kind"] == "SHORTAGE"]
         assert "P01" in shortage_ids
-        assert "[LOCAL] !!" in capsys.readouterr().out
+        assert "[LOCAL] !!" in caplog.text
 
 
 def test_multi_store_ledger_isolation(tmp_path: Path) -> None:

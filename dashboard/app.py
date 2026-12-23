@@ -39,6 +39,7 @@ from dashboard.approval_client import (  # noqa: E402
     format_transfer_history_rows,
     is_proposal_expired,
     submit_decision,
+    summarize_store_health,
 )
 
 st.set_page_config(
@@ -191,12 +192,35 @@ def _render_dashboard_body() -> None:
     metrics = pd.DataFrame(snapshot.get("metrics", []))
     kpis = snapshot.get("kpis", {})
     currency = cfg.meta.get("currency", "INR")
+    detailed_health, health_error = try_fetch(
+        cloud_url, "/api/v1/health/detailed", effective_admin_key, timeout=request_timeout
+    )
+
+    pending_badge = ""
+    if isinstance(detailed_health, dict):
+        pending_count = int(detailed_health.get("pending_approvals_count", 0))
+        if pending_count > 0:
+            pending_badge = f"  |  pending approvals: {pending_count}"
+    elif snapshot.get("pending_transfers"):
+        pending_badge = f"  |  pending approvals: {len(snapshot['pending_transfers'])}"
 
     st.caption(
         f"Simulated day {snapshot.get('sim_day', 0)}  |  "
         f"stores reporting: {', '.join(snapshot.get('stores_reporting', [])) or 'none yet'}  |  "
-        f"forecaster: {snapshot.get('forecaster', 'unknown')}"
+        f"forecaster: {snapshot.get('forecaster', 'unknown')}{pending_badge}"
     )
+
+    if isinstance(detailed_health, dict):
+        if detailed_health.get("database_ok") is False:
+            st.error("Cloud database health check failed. State updates may be unavailable.")
+        stale_stores, missing_stores, health_banner = summarize_store_health(detailed_health)
+        if health_banner:
+            if missing_stores:
+                st.error(health_banner)
+            elif stale_stores:
+                st.warning(health_banner)
+    elif health_error is not None:
+        st.caption("Detailed store health diagnostics unavailable from cloud.")
 
     if metrics.empty:
         st.warning("The cloud is running but no edge node has reported yet.")
