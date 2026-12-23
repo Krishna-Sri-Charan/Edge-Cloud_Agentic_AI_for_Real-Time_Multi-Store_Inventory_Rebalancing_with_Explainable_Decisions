@@ -320,7 +320,8 @@ def submit_decision(
 
     decided_by = redact_secret(str(body.get("decided_by") or payload["approver"] or ""), token)
     decided_at = body.get("decided_at")
-    decision_note = body.get("decision_note")
+    raw_note = body.get("decision_note")
+    decision_note = redact_secret(str(raw_note), token) if raw_note is not None else None
     verb = "Approved" if expected_status == "APPROVED" else "Rejected"
     return DecisionResult(
         ok=True,
@@ -328,7 +329,7 @@ def submit_decision(
         status=resp_status,
         decided_by=decided_by or None,
         decided_at=str(decided_at) if decided_at is not None else None,
-        decision_note=str(decision_note) if decision_note is not None else None,
+        decision_note=decision_note,
         message=f"{verb} transfer {tid} (decided by {decided_by}).",
         status_code=code,
         refresh_needed=True,
@@ -391,3 +392,49 @@ def format_transfer_history_rows(transfers: List[dict]) -> List[dict]:
             }
         )
     return rows
+
+
+def summarize_store_health(
+    health_payload: Optional[dict],
+) -> Tuple[List[dict], List[dict], str]:
+    """
+    Classify stale and missing stores from ``GET /api/v1/health/detailed``.
+
+    Returns ``(stale_entries, missing_entries, banner_message)``. When all
+    configured stores are healthy (or payload is unavailable), returns empty
+    lists and an empty message.
+    """
+    if not isinstance(health_payload, dict):
+        return [], [], ""
+
+    stores = health_payload.get("stores")
+    if not isinstance(stores, list):
+        return [], [], ""
+
+    stale: List[dict] = []
+    missing: List[dict] = []
+    parts: List[str] = []
+    for entry in stores:
+        if not isinstance(entry, dict):
+            continue
+        status = str(entry.get("status", "")).upper()
+        sid = str(entry.get("store_id", "?"))
+        if status == "MISSING":
+            missing.append(entry)
+            parts.append(f"{sid} (MISSING)")
+        elif status == "STALE":
+            stale.append(entry)
+            age = entry.get("last_seen_seconds_ago")
+            age_label = f"{float(age):.0f}s ago" if age is not None else "stale"
+            parts.append(f"{sid} (STALE, last seen {age_label})")
+
+    if not parts:
+        return [], [], ""
+
+    threshold = health_payload.get("stale_threshold_seconds")
+    threshold_note = f" (threshold: {threshold}s)" if threshold is not None else ""
+    message = (
+        f"Store heartbeat alert{threshold_note}: {', '.join(parts)}. "
+        "Coordination waits for every configured store to report."
+    )
+    return stale, missing, message

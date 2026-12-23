@@ -21,7 +21,9 @@ the viva, it is the quickest way to show the API surface.
 
 from __future__ import annotations
 
+import logging
 import math
+import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import List, Optional
@@ -53,13 +55,24 @@ from common.config import (
     db_auto_migrate,
     db_connect_timeout,
     load_config,
+    log_format,
+    log_level,
     max_request_body_bytes,
+    stale_store_seconds,
+)
+from common.logging_config import (
+    REQUEST_ID_HEADER,
+    configure_logging,
+    normalize_request_id,
+    reset_request_id,
+    set_request_id,
 )
 from common.schemas import (
     Alert,
     CoordinationResult,
     DecisionRequest,
     DecisionResponse,
+    DetailedHealthResponse,
     ForecastRequest,
     ForecastResponse,
     ProductMetrics,
@@ -67,12 +80,16 @@ from common.schemas import (
     SalesIngestResponse,
     Snapshot,
     StateUpdateResponse,
+    StoreHealthEntry,
+    StoreHealthStatus,
     StoreStateUpdate,
     TransferRecommendation,
     TransferStatus,
     utc_now,
 )
 from ml_models.forecaster import DemandForecaster
+
+logger = logging.getLogger("cloud_service.main")
 
 # --------------------------------------------------------------------------- #
 # Start-up: load config + model once, reuse for every request
@@ -113,11 +130,91 @@ def require_transfer_receiver(
     verify_transfer_receiver(transfer_id, state.get_transfer, x_api_key)
 
 
+class RequestIDMiddleware:
+    """Attach/echo X-Request-ID and emit one structured HTTP request log line."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        incoming = None
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"x-request-id":
+                incoming = value.decode("latin-1", errors="ignore")
+                break
+
+        request_id = normalize_request_id(incoming)
+        token = set_request_id(request_id)
+        started = time.perf_counter()
+        status_code = 500
+
+        async def send_with_request_id(message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 500))
+                headers = list(message.get("headers") or [])
+                headers = [h for h in headers if h[0].lower() != b"x-request-id"]
+                headers.append((REQUEST_ID_HEADER.encode("latin-1"), request_id.encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_request_id)
+        finally:
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            method = scope.get("method", "")
+            path = scope.get("path", "")
+            logger.info(
+                "%s %s -> %d (%.2f ms)",
+                method,
+                path,
+                status_code,
+                duration_ms,
+                extra={
+                    "event": "http_request",
+                    "request_id": request_id,
+                    "fields": {
+                        "method": method,
+                        "path": path,
+                        "status_code": status_code,
+                        "duration_ms": duration_ms,
+                    },
+                },
+            )
+            reset_request_id(token)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    configure_logging(
+        level=log_level(cfg.cloud.log_level),
+        log_format=log_format(),
+        service_name="cloud_service",
+    )
     validate_security_config(
         cfg.store_ids,
         max_body_default=cfg.cloud.max_request_body_bytes,
+    )
+    backend, db_ok = state.database_health()
+    logger.info(
+        "Cloud service started (forecaster=%s, db=%s, db_ok=%s)",
+        forecaster.backend,
+        backend,
+        db_ok,
+        extra={
+            "event": "service_started",
+            "fields": {
+                "forecaster": forecaster.backend,
+                "forecaster_trained": forecaster.is_trained,
+                "database_backend": backend,
+                "database_ok": db_ok,
+                "stores": cfg.store_ids,
+            },
+        },
     )
     try:
         yield
@@ -144,14 +241,17 @@ def create_app() -> FastAPI:
         RequestBodySizeLimitMiddleware,
         max_bytes=max_request_body_bytes(cfg.cloud.max_request_body_bytes),
     )
-    # Register CORSMiddleware outermost so allowed origins keep CORS headers on 413 responses.
+    # Register CORSMiddleware outside body/auth guards so allowed origins keep CORS headers on 413 responses.
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cors_allowed_origins(),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "X-API-Key"],
+        allow_headers=["Content-Type", "X-API-Key", REQUEST_ID_HEADER],
+        expose_headers=[REQUEST_ID_HEADER],
     )
+    # Register RequestIDMiddleware outermost so every response (including 401/413/CORS) carries X-Request-ID.
+    application.add_middleware(RequestIDMiddleware)
 
     @application.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -164,6 +264,20 @@ def create_app() -> FastAPI:
     @application.exception_handler(SQLAlchemyError)
     async def database_exception_handler(request: Request, exc: SQLAlchemyError):
         """Return HTTP 503 cleanly without leaking connection strings or SQL details."""
+        logger.error(
+            "Database error handling %s %s (%s)",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+            extra={
+                "event": "database_error",
+                "fields": {
+                    "method": request.method,
+                    "path": request.url.path,
+                    "error_type": type(exc).__name__,
+                },
+            },
+        )
         return JSONResponse(
             status_code=503,
             content={"detail": "Database temporarily unavailable"},
@@ -231,13 +345,30 @@ def maybe_coordinate(sim_day: int) -> Optional[CoordinationResult]:
     shipment arrives. Executed atomically via ``state.coordinate_once`` so
     concurrent heartbeats cannot persist duplicate transfers.
     """
-    return state.coordinate_once(
+    result = state.coordinate_once(
         sim_day=sim_day,
         expected_stores=cfg.store_ids,
         coordinate_fn=lambda metrics: _apply_approval_policy(
             coordinator.coordinate(metrics, sim_day=sim_day), sim_day
         ),
     )
+    if result is not None:
+        logger.info(
+            "Coordination completed for day %d: %d transfer(s), %d alert(s)",
+            sim_day,
+            len(result.transfers),
+            len(result.alerts),
+            extra={
+                "event": "coordination_completed",
+                "fields": {
+                    "sim_day": sim_day,
+                    "transfers": len(result.transfers),
+                    "alerts": len(result.alerts),
+                    "require_approval": cfg.policy.require_approval,
+                },
+            },
+        )
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -266,6 +397,83 @@ def register_routes(application: FastAPI) -> None:
             "stores_reporting": state.stores_reporting(),
             "forecaster_trained": forecaster.is_trained,
         }
+
+    @application.get(
+        "/api/v1/health/detailed",
+        response_model=DetailedHealthResponse,
+        tags=["meta"],
+        summary="Detailed per-store freshness and operational health",
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            503: {"description": "ADMIN_API_KEY is not configured in production"},
+        },
+    )
+    def detailed_health(_: None = Depends(require_admin_read)):
+        """Report per-store heartbeat freshness, coordination lag, DB status, and approval backlog."""
+        now = utc_now()
+        threshold = stale_store_seconds(cfg.cloud.stale_store_seconds)
+        db_backend, db_ok = state.database_health()
+        last_seen: dict = {}
+        pending_count = 0
+        sim_day = 0
+        last_coord_day = -1
+        stores_reporting: List[str] = []
+
+        if db_ok:
+            try:
+                last_seen = state.store_last_seen()
+                pending_count = state.pending_approvals_count()
+                sim_day = state.sim_day
+                last_coord_day = state.last_coordinated_day
+                stores_reporting = sorted(last_seen.keys())
+            except Exception as exc:
+                logger.error(
+                    "Failed collecting detailed health state (%s)",
+                    type(exc).__name__,
+                    extra={"event": "health_state_error", "fields": {"error_type": type(exc).__name__}},
+                )
+                db_ok = False
+
+        entries: List[StoreHealthEntry] = []
+        for store in cfg.stores:
+            if store.id not in last_seen:
+                entries.append(
+                    StoreHealthEntry(
+                        store_id=store.id,
+                        store_name=store.name,
+                        status=StoreHealthStatus.MISSING,
+                    )
+                )
+                continue
+            store_day, seen_at = last_seen[store.id]
+            age_seconds = round(max(0.0, (now - seen_at).total_seconds()), 1)
+            store_status = (
+                StoreHealthStatus.STALE if age_seconds > threshold else StoreHealthStatus.OK
+            )
+            entries.append(
+                StoreHealthEntry(
+                    store_id=store.id,
+                    store_name=store.name,
+                    status=store_status,
+                    sim_day=store_day,
+                    last_seen_at=seen_at,
+                    last_seen_seconds_ago=age_seconds,
+                )
+            )
+
+        return DetailedHealthResponse(
+            status="ok" if db_ok else "degraded",
+            uptime_seconds=round((now - state.started_at).total_seconds(), 1),
+            sim_day=sim_day,
+            last_coordination_day=last_coord_day,
+            stale_threshold_seconds=threshold,
+            database_backend=db_backend,
+            database_ok=db_ok,
+            forecaster_trained=forecaster.is_trained,
+            pending_approvals_count=pending_count,
+            stores_reporting=stores_reporting,
+            stores=entries,
+        )
 
     @application.get("/api/v1/config", tags=["meta"])
     def get_config(_: None = Depends(require_admin_read)):
@@ -540,6 +748,20 @@ def register_routes(application: FastAPI) -> None:
                 status_code=409,
                 detail=f"Cannot approve transfer in state {current}",
             )
+        logger.info(
+            "Transfer %s %s by %s",
+            transfer.transfer_id,
+            transfer.status.value.lower(),
+            transfer.decided_by,
+            extra={
+                "event": "transfer_decision",
+                "fields": {
+                    "transfer_id": transfer.transfer_id,
+                    "status": transfer.status.value,
+                    "decided_by": transfer.decided_by,
+                },
+            },
+        )
         return DecisionResponse(
             transfer_id=transfer.transfer_id,
             status=transfer.status,
@@ -581,6 +803,20 @@ def register_routes(application: FastAPI) -> None:
                 status_code=409,
                 detail=f"Cannot reject transfer in state {current}",
             )
+        logger.info(
+            "Transfer %s %s by %s",
+            transfer.transfer_id,
+            transfer.status.value.lower(),
+            transfer.decided_by,
+            extra={
+                "event": "transfer_decision",
+                "fields": {
+                    "transfer_id": transfer.transfer_id,
+                    "status": transfer.status.value,
+                    "decided_by": transfer.decided_by,
+                },
+            },
+        )
         return DecisionResponse(
             transfer_id=transfer.transfer_id,
             status=transfer.status,
@@ -632,6 +868,7 @@ def register_routes(application: FastAPI) -> None:
     def reset(_: None = Depends(require_admin)):
         """Wipe cloud state - handy between demo runs."""
         state.reset()
+        logger.warning("Cloud state reset requested by admin", extra={"event": "state_reset"})
         return {"status": "reset"}
 
 

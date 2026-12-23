@@ -20,6 +20,7 @@ fallback is intentional - a demo should never crash because a file is missing.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -31,6 +32,7 @@ from ml_models.features import build_feature_row, build_index_maps
 
 MODEL_PATH = ARTIFACT_DIR / "forecaster.joblib"
 META_PATH = ARTIFACT_DIR / "forecaster_meta.json"
+logger = logging.getLogger("ml_models.forecaster")
 
 
 class DemandForecaster:
@@ -55,8 +57,12 @@ class DemandForecaster:
     def load(cls, path: Optional[Path] = None, store_ids=None, product_ids=None) -> "DemandForecaster":
         path = Path(path or MODEL_PATH)
         if not path.exists():
-            print(f"[forecaster] No model at {path} - using moving-average fallback. "
-                  f"Train one with:  python -m ml_models.train_forecaster")
+            logger.warning(
+                "No model at %s - using moving-average fallback. "
+                "Train one with: python -m ml_models.train_forecaster",
+                path,
+                extra={"event": "forecaster_fallback", "fields": {"model_path": str(path)}},
+            )
             smap, pmap = build_index_maps(store_ids or [], product_ids or [])
             return cls(store_map=smap, product_map=pmap)
 

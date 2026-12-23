@@ -100,6 +100,7 @@ AUTH_MATRIX = [
     ("GET", "/", {"none": 200, "wrong": 200, "store_s1": 200, "other_store": 200, "admin": 200}),
     ("GET", "/health", {"none": 200, "wrong": 200, "store_s1": 200, "other_store": 200, "admin": 200}),
     # Admin-protected commercial read endpoints
+    ("GET", "/api/v1/health/detailed", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
     ("GET", "/api/v1/config", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
     ("GET", "/api/v1/inventory", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
     ("GET", "/api/v1/metrics", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),

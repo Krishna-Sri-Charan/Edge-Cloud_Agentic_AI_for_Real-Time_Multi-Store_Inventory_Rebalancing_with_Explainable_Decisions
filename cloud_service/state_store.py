@@ -20,7 +20,7 @@ import json
 import threading
 import zlib
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Callable, Dict, List, Optional, Protocol, runtime_checkable
 
 from sqlalchemy import Engine, delete, func, select, text, update as sa_update
@@ -141,6 +141,9 @@ class StateStoreProtocol(Protocol):
     ) -> List[TransferRecommendation]: ...
     def current_alerts(self) -> List[Alert]: ...
     def kpis(self) -> Dict[str, float]: ...
+    def store_last_seen(self) -> Dict[str, tuple[int, datetime]]: ...
+    def pending_approvals_count(self) -> int: ...
+    def database_health(self) -> tuple[str, bool]: ...
     def upsert_sales(self, store_id: str, events: List[SalesEvent]) -> int: ...
     def get_sales_history(
         self, store_id: str, product_id: str, limit: int = 365
@@ -157,6 +160,7 @@ class InMemoryStateStore:
 
         self.latest_state: Dict[str, StoreStateUpdate] = {}
         self.latest_metrics: Dict[str, List[ProductMetrics]] = {}
+        self.last_seen_at: Dict[str, datetime] = {}
         self._last_result: Optional[CoordinationResult] = None
 
         # transfer_id -> recommendation (full audit log, newest last)
@@ -225,6 +229,7 @@ class InMemoryStateStore:
         with self._lock:
             previous = self.latest_state.get(update.store_id)
             self.latest_state[update.store_id] = update
+            self.last_seen_at[update.store_id] = utc_now()
             self._sim_day = max(self._sim_day, update.sim_day)
 
             # Only count losses from a genuinely new tick, never a re-post.
@@ -419,6 +424,28 @@ class InMemoryStateStore:
             result.update(_compute_approval_kpis(transfer_items))
             return result
 
+    # ------------------------------------------------------------------ health
+    def store_last_seen(self) -> Dict[str, tuple[int, datetime]]:
+        with self._lock:
+            out: Dict[str, tuple[int, datetime]] = {}
+            for sid, state_update in self.latest_state.items():
+                seen_at = self.last_seen_at.get(sid, state_update.sent_at)
+                if seen_at.tzinfo is None:
+                    seen_at = seen_at.replace(tzinfo=timezone.utc)
+                out[sid] = (state_update.sim_day, seen_at)
+            return out
+
+    def pending_approvals_count(self) -> int:
+        with self._lock:
+            return sum(
+                1
+                for t in self.transfer_log.values()
+                if _status_value(t.status) == TransferStatus.PROPOSED.value
+            )
+
+    def database_health(self) -> tuple[str, bool]:
+        return "memory", True
+
     # ------------------------------------------------------------------ sales
     def upsert_sales(self, store_id: str, events: List[SalesEvent]) -> int:
         with self._lock:
@@ -445,6 +472,7 @@ class InMemoryStateStore:
         with self._lock:
             self.latest_state.clear()
             self.latest_metrics.clear()
+            self.last_seen_at.clear()
             self.transfer_log.clear()
             self.undelivered.clear()
             self._last_result = None
@@ -1118,6 +1146,42 @@ class SqlStateStore:
                 "transfers_expired": float(expired),
                 "approval_rate": approval_rate,
             }
+
+    # ------------------------------------------------------------------ health
+    def store_last_seen(self) -> Dict[str, tuple[int, datetime]]:
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    store_state.c.store_id,
+                    store_state.c.sim_day,
+                    store_state.c.received_at,
+                )
+            ).mappings().all()
+            out: Dict[str, tuple[int, datetime]] = {}
+            for row in rows:
+                seen_at = datetime.fromisoformat(str(row["received_at"]).replace("Z", "+00:00"))
+                if seen_at.tzinfo is None:
+                    seen_at = seen_at.replace(tzinfo=timezone.utc)
+                out[str(row["store_id"])] = (int(row["sim_day"]), seen_at)
+            return out
+
+    def pending_approvals_count(self) -> int:
+        with self._engine.connect() as conn:
+            count = conn.execute(
+                select(func.count(transfers.c.transfer_id)).where(
+                    transfers.c.status == TransferStatus.PROPOSED.value
+                )
+            ).scalar_one()
+            return int(count)
+
+    def database_health(self) -> tuple[str, bool]:
+        backend = self._engine.dialect.name
+        try:
+            with self._engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            return backend, True
+        except Exception:
+            return backend, False
 
     # ------------------------------------------------------------------ sales
     def upsert_sales(self, store_id: str, events: List[SalesEvent]) -> int:

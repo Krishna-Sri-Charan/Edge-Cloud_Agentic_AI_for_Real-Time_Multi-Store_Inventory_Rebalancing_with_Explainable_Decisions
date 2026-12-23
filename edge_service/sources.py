@@ -10,6 +10,7 @@ Real POS integration (``PosApiSource``) is intentionally out of scope.
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from pathlib import Path
 from typing import Optional, Protocol, Tuple, runtime_checkable
@@ -19,6 +20,8 @@ import pandas as pd
 from common.config import AppConfig, DATA_DIR, ROOT_DIR
 from simulation.demand_model import DemandModel
 from simulation.replay_model import ReplayDemandModel, load_replay_model
+
+logger = logging.getLogger("edge_service.sources")
 
 
 @runtime_checkable
@@ -82,8 +85,12 @@ def _resolve_path(raw: str | Path) -> Path:
 def _load_simulated_history(store_id: str) -> Optional[pd.DataFrame]:
     path = Path(DATA_DIR / "sales_history.csv")
     if not path.exists():
-        print(f"[{store_id}] WARNING: {path} missing - starting with no sales history.")
-        print(f"[{store_id}] Run:  python -m simulation.generate_data")
+        logger.warning(
+            "[%s] %s missing - starting with no sales history. Run: python -m simulation.generate_data",
+            store_id,
+            path,
+            extra={"event": "sales_history_missing", "fields": {"store_id": store_id, "path": str(path)}},
+        )
         return None
     df = pd.read_csv(path, parse_dates=["date"])
     return df[df["store_id"] == store_id]

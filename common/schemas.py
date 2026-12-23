@@ -444,3 +444,35 @@ class Snapshot(BaseModel):
     kpis: Dict[str, float] = Field(default_factory=dict)
     transfer_log: List[TransferRecommendation] = Field(default_factory=list)
     pending_transfers: List[TransferRecommendation] = Field(default_factory=list)
+
+
+class StoreHealthStatus(str, Enum):
+    """Freshness state of an edge node as seen by the cloud coordinator."""
+    OK = "OK"
+    STALE = "STALE"
+    MISSING = "MISSING"
+
+
+class StoreHealthEntry(BaseModel):
+    """Per-store heartbeat freshness reported by GET /api/v1/health/detailed."""
+    store_id: str
+    store_name: str = ""
+    status: StoreHealthStatus
+    sim_day: Optional[int] = None
+    last_seen_at: Optional[datetime] = None
+    last_seen_seconds_ago: Optional[float] = None
+
+
+class DetailedHealthResponse(BaseModel):
+    """Operational diagnostics for admins and monitoring (Phase 10)."""
+    status: str
+    uptime_seconds: float
+    sim_day: int
+    last_coordination_day: int
+    stale_threshold_seconds: int
+    database_backend: str
+    database_ok: bool
+    forecaster_trained: bool
+    pending_approvals_count: int
+    stores_reporting: List[str] = Field(default_factory=list)
+    stores: List[StoreHealthEntry] = Field(default_factory=list)

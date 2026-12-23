@@ -157,6 +157,8 @@ class CloudConfig:
     auto_migrate: bool = False
     db_connect_timeout_seconds: int = 10
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+    stale_store_seconds: int = 60
+    log_level: str = "INFO"
 
 
 # --------------------------------------------------------------------------- #
@@ -414,3 +416,40 @@ def edge_ledger_dir(default: str = "data") -> Path:
     if not path.is_absolute():
         path = ROOT_DIR / path
     return path
+
+
+def stale_store_seconds(default: int = 60) -> int:
+    """Seconds without a heartbeat before a reporting store is flagged STALE."""
+    load_dotenv_if_present()
+    raw = os.getenv("STALE_STORE_SECONDS", "").strip()
+    if not raw:
+        if default <= 0:
+            raise ValueError(f"stale_store_seconds must be > 0, got {default}")
+        return default
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"STALE_STORE_SECONDS must be > 0, got {value}")
+    return value
+
+
+def log_level(default: str = "INFO") -> str:
+    """Return configured log level name from LOG_LEVEL env var or config default."""
+    load_dotenv_if_present()
+    valid = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+    raw = os.getenv("LOG_LEVEL", "").strip().upper()
+    candidate = raw or default.strip().upper()
+    if candidate not in valid:
+        raise ValueError(f"Invalid LOG_LEVEL={candidate!r}. Expected one of {sorted(valid)}")
+    return candidate
+
+
+def log_format(env: Optional[str] = None) -> str:
+    """Return ``json`` or ``text`` from LOG_FORMAT env var (JSON default in production)."""
+    load_dotenv_if_present()
+    raw = os.getenv("LOG_FORMAT", "").strip().lower()
+    if not raw:
+        resolved_env = env if env is not None else environment()
+        return "json" if resolved_env == "production" else "text"
+    if raw not in {"json", "text"}:
+        raise ValueError(f"Invalid LOG_FORMAT={raw!r}. Expected 'json' or 'text'")
+    return raw
