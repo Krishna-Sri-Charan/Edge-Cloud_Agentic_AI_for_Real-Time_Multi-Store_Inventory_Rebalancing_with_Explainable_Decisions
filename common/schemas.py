@@ -61,6 +61,16 @@ class RiskLevel(str, Enum):
     LOW = "LOW"
 
 
+class TransferStatus(str, Enum):
+    """Lifecycle states for a transfer recommendation (Phase 8 / D4)."""
+    PROPOSED = "PROPOSED"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    DISPATCHED = "DISPATCHED"
+    RECEIVED = "RECEIVED"
+
+
 class ReasonCode(str, Enum):
     """Machine-readable reasons. The Explainer turns these into English."""
     RECEIVER_BELOW_MIN_COVER = "RECEIVER_BELOW_MIN_COVER"
@@ -191,7 +201,46 @@ class TransferRecommendation(BaseModel):
     receiver_cover_before: float = 0.0
     receiver_cover_after: float = 0.0
 
-    status: str = "PENDING"  # PENDING -> DISPATCHED -> RECEIVED
+    status: TransferStatus = TransferStatus.APPROVED
+    decided_by: Optional[str] = None
+    decided_at: Optional[datetime] = None
+    decision_note: Optional[str] = None
+    expires_after_day: Optional[int] = None
+
+
+class DecisionRequest(BaseModel):
+    """Admin decision payload for approving or rejecting a PROPOSED transfer."""
+    approver: str = Field(min_length=1, max_length=120, description="Name or ID of reviewer")
+    note: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Optional context/rationale stored in the audit trail",
+    )
+
+    @field_validator("approver")
+    @classmethod
+    def _strip_approver(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("approver must not be blank")
+        return cleaned
+
+    @field_validator("note")
+    @classmethod
+    def _normalize_note(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class DecisionResponse(BaseModel):
+    """Confirmation returned after an approve or reject decision."""
+    transfer_id: str
+    status: TransferStatus
+    decided_by: Optional[str] = None
+    decided_at: Optional[datetime] = None
+    decision_note: Optional[str] = None
 
 
 class Alert(BaseModel):
@@ -394,3 +443,4 @@ class Snapshot(BaseModel):
     alerts: List[Alert] = Field(default_factory=list)
     kpis: Dict[str, float] = Field(default_factory=dict)
     transfer_log: List[TransferRecommendation] = Field(default_factory=list)
+    pending_transfers: List[TransferRecommendation] = Field(default_factory=list)

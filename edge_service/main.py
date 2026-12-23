@@ -56,6 +56,7 @@ from ml_models.forecaster import DemandForecaster
 
 STATUS_MARK = {"SHORTAGE": "!!", "LOW": "! ", "HEALTHY": "  ", "EXCESS": "++"}
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+UNAUTHORIZED_TRANSFER_STATUSES = frozenset({"PROPOSED", "REJECTED", "EXPIRED"})
 
 
 def _safe_error_detail(response: Optional[requests.Response]) -> str:
@@ -380,6 +381,10 @@ class EdgeNode:
 
         for transfer in response.get("transfers_out", []):
             tid = str(transfer["transfer_id"])
+            status = str(transfer.get("status", "")).upper()
+            if status in UNAUTHORIZED_TRANSFER_STATUSES:
+                print(f"[{self.store_id}] SKIP unapproved outgoing transfer {tid} (status={status})")
+                continue
             if self._has_applied_transfer(tid):
                 print(f"[{self.store_id}] SKIP duplicate outgoing transfer {tid}")
                 continue
@@ -410,6 +415,10 @@ class EdgeNode:
 
         for transfer in response.get("transfers_in", []):
             tid = str(transfer["transfer_id"])
+            status = str(transfer.get("status", "")).upper()
+            if status in UNAUTHORIZED_TRANSFER_STATUSES:
+                print(f"[{self.store_id}] SKIP unapproved incoming transfer {tid} (status={status})")
+                continue
             if self._has_applied_transfer(tid):
                 print(f"[{self.store_id}] SKIP duplicate incoming transfer {tid}")
                 continue

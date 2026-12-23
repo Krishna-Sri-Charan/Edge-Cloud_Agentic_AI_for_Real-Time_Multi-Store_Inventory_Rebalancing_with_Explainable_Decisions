@@ -69,7 +69,7 @@ the first `/audit` run in Antigravity must independently confirm or correct ever
 | 5 | Persistent cloud state (and sales endpoint if D2 = yes) | 2 | done — SQLite verified; live PostgreSQL `NOT VERIFIED` (`107 passed, 1 skipped, 3 xfailed`; golden `1 passed`; `33 passed, 0 failed`; `ruff check .` passed; `pip check` clean) |
 | 6 | Security | 2 | done — local verified; Render redeploy/Docker/CI `NOT VERIFIED` (`146 passed, 1 skipped, 0 xfailed` non-slow; golden `1 passed`; `33 passed, 0 failed`; `ruff check .` passed; `pip check` clean) |
 | 7 | Edge resilience, durable edge ledger, architecture alignment | 2 | done — local verified; live Render outage/redeploy `NOT VERIFIED` (`165 passed, 0 failed, 1 skipped, 1 deselected` non-slow; golden `1 passed`; `33 passed, 0 failed`; `run_simulation --days 45` exact match; `ruff check .` passed; `pip check` clean) |
-| 8 | Human approval workflow (if D4 = yes) | 2 | not started |
+| 8 | Human approval workflow (if D4 = yes) | 2 | done — local SQLite verified; live PostgreSQL/Render/Streamlit UI click-through `NOT VERIFIED` (`174 passed, 0 failed, 1 skipped, 1 deselected` non-slow; golden `1 passed`; `33 passed, 0 failed`; `run_simulation --days 45` exact match; `ruff check .` passed; `pip check` clean) |
 | 9 | Observability and dashboard completion | 2 | not started |
 | 10 | Final deployment and hardening verification | 1 | not started |
 | 11 | Model experiment, re-baseline, documentation, final QA | 1 | not started |

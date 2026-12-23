@@ -100,6 +100,14 @@ class PolicyConfig:
     min_transfer_qty: int
     max_transfer_qty: int
     transfer_lead_time_days: int
+    require_approval: bool = False
+    approval_expiry_days: int = 2
+
+    def __post_init__(self) -> None:
+        if self.approval_expiry_days < 0:
+            raise ValueError(
+                f"policy.approval_expiry_days must be >= 0, got {self.approval_expiry_days}"
+            )
 
 
 @dataclass

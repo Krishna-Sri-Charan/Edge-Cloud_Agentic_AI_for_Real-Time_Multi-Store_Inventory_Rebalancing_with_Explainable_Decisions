@@ -95,6 +95,8 @@ policy:
   min_transfer_qty: 5           # ignore trivially small transfers
   max_transfer_qty: 80          # truck/handling limit per line
   transfer_lead_time_days: 1    # store-to-store shipment time
+  require_approval: false       # true requires admin approval before edge dispatch (Phase 8 / D4)
+  approval_expiry_days: 2       # PROPOSED recommendations expire after N simulated days
 
 # -----------------------------------------------------------------------------
 # 4b. FORECASTING - censored demand correction
