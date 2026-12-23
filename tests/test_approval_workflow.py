@@ -455,3 +455,84 @@ def test_edge_defensive_guard_skips_unapproved_transfers() -> None:
         assert node.transfers_in == 0
         assert node.inventory.products["P01"].on_hand == p01_before
         assert node.inventory.in_transit("P02") == 0
+
+
+@pytest.mark.skipif(
+    not __import__("os").getenv("TEST_POSTGRES_URL"),
+    reason="TEST_POSTGRES_URL not set; live PostgreSQL approval verification deferred",
+)
+def test_postgres_approval_workflow_roundtrip() -> None:
+    """Verify atomic PostgreSQL approval locking across independent connections/transactions."""
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from cloud_service.db import run_migrations
+
+    url = os.environ["TEST_POSTGRES_URL"]
+    run_migrations(url)
+
+    # Two independent engines/pools so FOR UPDATE runs across distinct DB connections/txs.
+    store_a = build_state_store(url, auto_migrate=False)
+    store_b = build_state_store(url, auto_migrate=False)
+    try:
+        store_a.reset()
+        store_a.register_result(
+            CoordinationResult(
+                sim_day=1,
+                transfers=[
+                    _make_transfer("PG-APP-1", status=TransferStatus.PROPOSED, expires_after_day=3),
+                    _make_transfer("PG-REJ-1", status=TransferStatus.PROPOSED, expires_after_day=3),
+                    _make_transfer("PG-EXP-1", status=TransferStatus.PROPOSED, expires_after_day=1),
+                ],
+            )
+        )
+
+        # Unapproved transfers must never be delivered.
+        assert store_a.pop_transfers_for("S3") == []
+        assert store_a.pop_transfers_for("S1") == []
+
+        # Concurrent double-approval across independent connections: exactly one winner.
+        barrier = threading.Barrier(2, timeout=10)
+
+        def _approve(target_store, approver: str):
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError as exc:
+                raise AssertionError("Concurrent approval barrier timed out or broke") from exc
+            return target_store.record_decision(
+                "PG-APP-1",
+                TransferStatus.APPROVED,
+                approver=approver,
+                note=f"decision by {approver}",
+                current_sim_day=1,
+            )[0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_a = pool.submit(_approve, store_a, "alice")
+            f_b = pool.submit(_approve, store_b, "bob")
+            outcomes = sorted([f_a.result(timeout=30), f_b.result(timeout=30)])
+        assert outcomes == ["invalid_state", "ok"]
+
+        # Reject and expire paths prevent delivery.
+        rej_outcome, rej_rec = store_b.record_decision(
+            "PG-REJ-1",
+            TransferStatus.REJECTED,
+            approver="carol",
+            note="Supplier en route",
+            current_sim_day=1,
+        )
+        assert rej_outcome == "ok" and rej_rec is not None and rej_rec.status == TransferStatus.REJECTED
+        assert store_a.expire_stale_transfers(current_sim_day=2) == 1
+        expired = store_b.get_transfer("PG-EXP-1")
+        assert expired is not None and expired.status == TransferStatus.EXPIRED
+
+        # Approved transfer reaches both donor and receiver exactly once across stores.
+        assert [t.transfer_id for t in store_b.pop_transfers_for("S3")] == ["PG-APP-1"]
+        assert [t.transfer_id for t in store_a.pop_transfers_for("S1")] == ["PG-APP-1"]
+        assert store_a.pop_transfers_for("S3") == []
+        assert store_b.pop_transfers_for("S1") == []
+    finally:
+        store_a.reset()
+        store_a.close()
+        store_b.close()

@@ -425,7 +425,10 @@ def summarize_store_health(
         elif status == "STALE":
             stale.append(entry)
             age = entry.get("last_seen_seconds_ago")
-            age_label = f"{float(age):.0f}s ago" if age is not None else "stale"
+            try:
+                age_label = f"{float(age):.0f}s ago" if age is not None else "stale"
+            except (TypeError, ValueError):
+                age_label = "stale"
             parts.append(f"{sid} (STALE, last seen {age_label})")
 
     if not parts:

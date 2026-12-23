@@ -41,3 +41,90 @@ jobs:
 
       - name: Run unchanged smoke test
         run: python scripts/smoke_test.py
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: inventory_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d inventory_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      TEST_POSTGRES_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test
+      DATABASE_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies from lockfile
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock
+
+      - name: Verify Alembic upgrade -> downgrade -> upgrade on PostgreSQL 16
+        run: |
+          alembic upgrade head
+          alembic current
+          alembic downgrade -1
+          alembic current
+          alembic upgrade head
+          alembic current
+
+      - name: Run PostgreSQL persistence and approval tests (must execute with zero skips)
+        run: |
+          python -m pytest -v -rs \
+            tests/test_state_store_persistence.py::test_postgres_live_persistence_smoke \
+            tests/test_approval_workflow.py::test_postgres_approval_workflow_roundtrip \
+            --junitxml=postgres-results.xml
+          python -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('postgres-results.xml').getroot(); s=r if r.tag=='testsuite' else r.find('testsuite'); tests=int(s.attrib['tests']); skipped=int(s.attrib['skipped']); failures=int(s.attrib['failures'])+int(s.attrib['errors']); print(f'postgres tests={tests} skipped={skipped} failures={failures}'); sys.exit(0 if tests>=2 and skipped==0 and failures==0 else 1)"
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build cloud Docker image
+        run: docker build -f deploy/Dockerfile -t inventory-cloud:ci .
+
+      - name: Run container and verify /health returns HTTP 200
+        run: |
+          docker run --rm -d --name inventory-cloud-ci \
+            -p 127.0.0.1:8000:8000 \
+            -e ENVIRONMENT=development \
+            -e LOG_FORMAT=json \
+            -e PORT=8000 \
+            inventory-cloud:ci
+          for i in $(seq 1 30); do
+            STATUS=$(curl -sS -o /tmp/health.json -D /tmp/health.hdr -w "%{http_code}" http://127.0.0.1:8000/health || true)
+            if [ "$STATUS" = "200" ]; then
+              break
+            fi
+            sleep 1
+          done
+          echo "HTTP status: $STATUS"
+          cat /tmp/health.json
+          test "$STATUS" = "200"
+          grep -i "^x-request-id:" /tmp/health.hdr
+          python -c "import json; d=json.load(open('/tmp/health.json')); assert d['status']=='ok' and d.get('forecaster_trained') is True, d; print('health ok:', d)"
+
+      - name: Show container logs on failure and clean up
+        if: always()
+        run: |
+          docker logs inventory-cloud-ci || true
+          docker stop inventory-cloud-ci || true

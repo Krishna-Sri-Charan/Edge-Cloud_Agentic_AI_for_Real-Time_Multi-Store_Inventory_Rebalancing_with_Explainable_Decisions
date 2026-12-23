@@ -227,6 +227,41 @@ def test_auth_runs_before_body_validation(
         assert authed.status_code == 422
 
 
+def test_admin_approval_prevalidation_auth_matches_require_admin(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approval_paths = (
+        "/api/v1/transfers/TX-S3-S1/approve",
+        "/api/v1/transfers/TX-S3-S1/reject",
+    )
+
+    # Even in development mode, unset ADMIN_API_KEY fails closed with 503 before JSON parsing.
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    for path in approval_paths:
+        resp = client.post(path, content="{bad-json", headers={"Content-Type": "application/json"})
+        assert resp.status_code == 503
+
+    # With keys configured: missing key, wrong key, and STORE_KEY_S1 all return 401 before 422.
+    _configure_all_keys(monkeypatch)
+    for path in approval_paths:
+        for headers in (
+            {"Content-Type": "application/json"},
+            {"Content-Type": "application/json", "X-API-Key": "wrong-key"},
+            {"Content-Type": "application/json", "X-API-Key": S1_KEY},
+        ):
+            unauth = client.post(path, content="{bad-json", headers=headers)
+            assert unauth.status_code == 401
+
+        # Valid ADMIN_API_KEY passes through to FastAPI JSON parsing -> 422.
+        authed = client.post(
+            path,
+            content="{bad-json",
+            headers={"Content-Type": "application/json", "X-API-Key": ADMIN_KEY},
+        )
+        assert authed.status_code == 422
+
+
 def test_unknown_store_id_with_valid_key_returns_401(
     client: TestClient,
     make_state_payload: Callable[..., dict],

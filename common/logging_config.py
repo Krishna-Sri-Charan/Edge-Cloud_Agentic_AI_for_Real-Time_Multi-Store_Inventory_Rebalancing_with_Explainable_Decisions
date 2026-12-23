@@ -108,7 +108,10 @@ class SecretRedactionFilter(logging.Filter):
 
         req_id = getattr(record, "request_id", None) or get_request_id()
         if req_id:
-            record.request_id = str(req_id)
+            record.request_id = redact_sensitive_text(str(req_id), self._extra_secrets)
+
+        if isinstance(record.exc_text, str) and record.exc_text:
+            record.exc_text = redact_sensitive_text(record.exc_text, self._extra_secrets)
 
         fields = getattr(record, "fields", None)
         if isinstance(fields, dict):
@@ -134,7 +137,7 @@ class JsonLogFormatter(logging.Formatter):
             payload["service"] = self.service_name
         req_id = getattr(record, "request_id", None) or get_request_id()
         if req_id:
-            payload["request_id"] = str(req_id)
+            payload["request_id"] = redact_sensitive_text(str(req_id))
         event = getattr(record, "event", None)
         if event:
             payload["event"] = str(event)
@@ -154,7 +157,7 @@ class TextLogFormatter(logging.Formatter):
             "%Y-%m-%dT%H:%M:%SZ"
         )
         req_id = getattr(record, "request_id", None) or get_request_id()
-        req_part = f" [req={req_id}]" if req_id else ""
+        req_part = f" [req={redact_sensitive_text(str(req_id))}]" if req_id else ""
         msg = redact_sensitive_text(record.getMessage())
         line = f"{ts} {record.levelname:<7} {record.name}{req_part} {msg}"
         if record.exc_info:
@@ -163,19 +166,27 @@ class TextLogFormatter(logging.Formatter):
 
 
 def resolve_log_level(raw_level: Optional[str] = None, default: str = "INFO") -> str:
-    """Resolve and validate a standard Python logging level name."""
-    candidate = (raw_level if raw_level is not None else os.getenv("LOG_LEVEL", "")).strip().upper()
+    """Resolve and validate a standard Python logging level name (raises on invalid explicit value)."""
+    if raw_level is not None:
+        candidate = raw_level.strip().upper()
+    else:
+        candidate = os.getenv("LOG_LEVEL", "").strip().upper()
     if not candidate:
         candidate = default.strip().upper()
-    return candidate if candidate in _VALID_LEVELS else "INFO"
+    if candidate not in _VALID_LEVELS:
+        raise ValueError(f"Invalid LOG_LEVEL={candidate!r}. Expected one of {sorted(_VALID_LEVELS)}")
+    return candidate
 
 
 def resolve_log_format(raw_format: Optional[str] = None, env_name: Optional[str] = None) -> str:
-    """Resolve ``json`` or ``text`` log format (JSON by default in production)."""
-    candidate = (
-        (raw_format if raw_format is not None else os.getenv("LOG_FORMAT", "")).strip().lower()
-    )
-    if candidate in {"json", "text"}:
+    """Resolve ``json`` or ``text`` log format (JSON by default in production; raises on invalid)."""
+    if raw_format is not None:
+        candidate = raw_format.strip().lower()
+    else:
+        candidate = os.getenv("LOG_FORMAT", "").strip().lower()
+    if candidate:
+        if candidate not in {"json", "text"}:
+            raise ValueError(f"Invalid LOG_FORMAT={candidate!r}. Expected 'json' or 'text'")
         return candidate
     resolved_env = (
         env_name if env_name is not None else os.getenv("ENVIRONMENT", "development")

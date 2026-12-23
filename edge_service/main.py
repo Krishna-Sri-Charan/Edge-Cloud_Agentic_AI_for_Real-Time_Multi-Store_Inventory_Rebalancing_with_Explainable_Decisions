@@ -44,7 +44,7 @@ from common.config import (
     log_level,
     store_api_key,
 )
-from common.logging_config import configure_logging
+from common.logging_config import REQUEST_ID_HEADER, configure_logging, normalize_request_id
 from common.schemas import ProductMetrics, StockStatus, StoreStateUpdate
 from edge_service.ledger_store import (
     AppliedTransferRecord,
@@ -139,6 +139,7 @@ class EdgeNode:
         self.units_out = 0
         self.offline_ticks = 0
         self.last_synced_day = -1
+        self.last_request_id = ""
         self._applied_transfer_ids: Set[str] = set()
         self.resumed_from_ledger = False
 
@@ -238,15 +239,24 @@ class EdgeNode:
         last_error = ""
 
         for attempt in range(max_retries + 1):
+            attempt_req_id = normalize_request_id(None)
+            attempt_headers = dict(headers) if headers else {}
+            attempt_headers[REQUEST_ID_HEADER] = attempt_req_id
+            self.last_request_id = attempt_req_id
             try:
                 response = self.session.request(
                     method=method,
                     url=url,
                     data=data,
                     json=json_body,
-                    headers=headers,
+                    headers=attempt_headers,
                     timeout=req_timeout,
                 )
+                resp_headers = getattr(response, "headers", None)
+                echoed_id = resp_headers.get(REQUEST_ID_HEADER) if resp_headers else None
+                effective_req_id = normalize_request_id(echoed_id or attempt_req_id)
+                self.last_request_id = effective_req_id
+
                 status = response.status_code
                 if 200 <= status < 300:
                     return response, status, ""
@@ -254,7 +264,7 @@ class EdgeNode:
                 detail = _safe_error_detail(response)
                 suffix = f": {detail}" if detail else ""
                 last_status = status
-                last_error = f"HTTP {status}{suffix}"
+                last_error = f"HTTP {status}{suffix} [req={effective_req_id}]"
 
                 if status in RETRYABLE_HTTP_STATUSES and attempt < max_retries:
                     self._sleep_fn(self._compute_backoff(attempt))
@@ -262,13 +272,13 @@ class EdgeNode:
                 return response, status, last_error
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_status = None
-                last_error = exc.__class__.__name__
+                last_error = f"{exc.__class__.__name__} [req={attempt_req_id}]"
                 if attempt < max_retries:
                     self._sleep_fn(self._compute_backoff(attempt))
                     continue
                 return None, None, last_error
             except requests.RequestException as exc:
-                return None, None, exc.__class__.__name__
+                return None, None, f"{exc.__class__.__name__} [req={attempt_req_id}]"
 
         return None, last_status, last_error
 
@@ -383,6 +393,7 @@ class EdgeNode:
                         "store_id": self.store_id,
                         "status_code": status,
                         "offline_ticks": self.offline_ticks,
+                        "request_id": self.last_request_id,
                     },
                 },
             )
@@ -398,6 +409,7 @@ class EdgeNode:
                         "store_id": self.store_id,
                         "status_code": status,
                         "offline_ticks": self.offline_ticks,
+                        "request_id": self.last_request_id,
                     },
                 },
             )
@@ -557,7 +569,14 @@ class EdgeNode:
                 self.store_id,
                 tid,
                 error,
-                extra={"event": "receipt_confirm_deferred", "fields": {"store_id": self.store_id, "transfer_id": tid}},
+                extra={
+                    "event": "receipt_confirm_deferred",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "transfer_id": tid,
+                        "request_id": self.last_request_id,
+                    },
+                },
             )
             stop = status is None or status in RETRYABLE_HTTP_STATUSES or status in {401, 403}
             return False, stop
@@ -577,7 +596,13 @@ class EdgeNode:
                 "[%s] sales replay deferred (%s)",
                 self.store_id,
                 error,
-                extra={"event": "sales_replay_deferred", "fields": {"store_id": self.store_id}},
+                extra={
+                    "event": "sales_replay_deferred",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "request_id": self.last_request_id,
+                    },
+                },
             )
             stop = status is None or status in RETRYABLE_HTTP_STATUSES or status in {401, 403}
             return False, stop
@@ -597,7 +622,14 @@ class EdgeNode:
                 self.store_id,
                 transfer_id,
                 error,
-                extra={"event": "receipt_confirm_failed", "fields": {"store_id": self.store_id, "transfer_id": transfer_id}},
+                extra={
+                    "event": "receipt_confirm_failed",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "transfer_id": transfer_id,
+                        "request_id": self.last_request_id,
+                    },
+                },
             )
 
     # ------------------------------------------------------------------- tick

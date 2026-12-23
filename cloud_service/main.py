@@ -39,6 +39,7 @@ from agents.coordinator_agent import CoordinatorAgent
 from agents.explainer import Explainer
 from agents.store_agent import StoreAgent
 from cloud_service.security import (
+    PreValidationAdminAuthMiddleware,
     PreValidationStoreAuthMiddleware,
     RequestBodySizeLimitMiddleware,
     require_admin,
@@ -236,6 +237,8 @@ def create_app() -> FastAPI:
 
     # Reject unauthenticated store/forecast POSTs before FastAPI JSON parsing.
     application.add_middleware(PreValidationStoreAuthMiddleware)
+    # Reject unauthenticated admin approval POSTs (matching require_admin) before JSON parsing.
+    application.add_middleware(PreValidationAdminAuthMiddleware)
     # Limit request body size before auth/JSON parsing.
     application.add_middleware(
         RequestBodySizeLimitMiddleware,
@@ -432,6 +435,11 @@ def register_routes(application: FastAPI) -> None:
                     type(exc).__name__,
                     extra={"event": "health_state_error", "fields": {"error_type": type(exc).__name__}},
                 )
+                last_seen = {}
+                pending_count = 0
+                sim_day = 0
+                last_coord_day = -1
+                stores_reporting = []
                 db_ok = False
 
         entries: List[StoreHealthEntry] = []
