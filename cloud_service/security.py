@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 from typing import Any, Callable, Dict, Optional, Sequence
 
@@ -368,5 +369,52 @@ class PreValidationStoreAuthMiddleware:
             if not is_admin and matched is None:
                 await _send_json_response(send, 401, "Invalid or missing X-API-Key header")
                 return
+
+        await self.app(scope, receive, send)
+
+
+_ADMIN_APPROVAL_PATH_RE = re.compile(r"^/api/v1/transfers/[^/]+/(?:approve|reject)$")
+
+
+class PreValidationAdminAuthMiddleware:
+    """Enforce admin credentials on approval POST routes before FastAPI JSON parsing.
+
+    Intentionally separate from ``PreValidationStoreAuthMiddleware``:
+    * Never accepts ``STORE_KEY_*`` credentials.
+    * Matches ``require_admin()`` exactly: fails closed with HTTP 503 when
+      ``ADMIN_API_KEY`` is unset (in both development and production), returns
+      HTTP 401 when the presented key is missing or invalid, and passes valid
+      admin requests through so malformed JSON still yields HTTP 422.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or not _ADMIN_APPROVAL_PATH_RE.fullmatch(scope.get("path", ""))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        expected = admin_api_key()
+        if not expected:
+            await _send_json_response(
+                send, 503, "Admin endpoint unavailable: ADMIN_API_KEY is not configured"
+            )
+            return
+
+        headers = scope.get("headers") or []
+        presented: Optional[str] = None
+        for k, v in headers:
+            if k.lower() == b"x-api-key":
+                presented = v.decode("latin-1")
+                break
+
+        if not safe_compare(presented, expected):
+            await _send_json_response(send, 401, "Invalid or missing X-API-Key header")
+            return
 
         await self.app(scope, receive, send)

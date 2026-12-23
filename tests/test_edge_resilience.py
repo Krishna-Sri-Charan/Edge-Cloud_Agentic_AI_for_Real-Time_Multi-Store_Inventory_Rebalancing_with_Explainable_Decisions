@@ -326,7 +326,45 @@ def test_retry_backoff_classifies_transient_vs_permanent_and_redacts_key(
 
     captured = caplog.text
     assert "HTTP 401" in captured
+    assert "req=" in captured
     assert secret_key not in captured
+
+
+def test_edge_sends_and_correlates_request_id_without_leaking_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret_key = "super-secret-edge-reqid-key"
+    monkeypatch.setattr(common_config, "load_dotenv_if_present", lambda: None)
+    monkeypatch.setenv("STORE_KEY_S1", secret_key)
+
+    seen_headers: List[Dict[str, str]] = []
+
+    def fail_with_echoed_id(method, url, data, json_body, timeout):
+        return _FakeResponse(401, {"detail": "Unauthorized"})
+
+    class _HeaderCapturingSession(_FakeSession):
+        def request(self, method, url, data=None, json=None, headers=None, timeout=None):
+            seen_headers.append(dict(headers or {}))
+            resp = super().request(method, url, data=data, json=json, headers=headers, timeout=timeout)
+            resp.headers = {"X-Request-ID": "cloud-echo-999"}
+            return resp
+
+    with EdgeNode(
+        "S1",
+        cloud_url="http://fake-cloud",
+        persist=False,
+        http_session=_HeaderCapturingSession(fail_with_echoed_id),
+        sleep_fn=lambda _s: None,
+    ) as node:
+        node.inventory.advance_day()
+        assert node.push_state() is None
+        assert len(seen_headers) == 1
+        sent_id = seen_headers[0].get("X-Request-ID", "")
+        assert len(sent_id) >= 8
+        assert node.last_request_id == "cloud-echo-999"
+
+    assert "cloud-echo-999" in caplog.text
+    assert secret_key not in caplog.text
 
 
 def test_hybrid_local_store_agent_flags_shortage_offline(

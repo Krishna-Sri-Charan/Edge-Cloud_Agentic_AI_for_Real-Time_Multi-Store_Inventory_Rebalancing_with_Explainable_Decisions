@@ -34,6 +34,8 @@ from common.logging_config import (
     normalize_request_id,
     redact_sensitive_text,
     reset_request_id,
+    resolve_log_format,
+    resolve_log_level,
     set_request_id,
 )
 from common.schemas import (
@@ -138,59 +140,74 @@ def test_structured_json_logging_and_secret_redaction(monkeypatch: pytest.Monkey
     test_logger = logging.getLogger("tests.observability")
     token = set_request_id("req-abc-123")
     try:
-        test_logger.info(
-            "Testing redaction admin=%s store=%s db=%s X-API-Key=inline-secret",
-            secret_admin,
-            secret_store,
-            db_url,
-            extra={
-                "event": "redaction_check",
-                "fields": {"nested": {"token": secret_admin, "ok": True}},
-            },
+        try:
+            test_logger.info(
+                "Testing redaction admin=%s store=%s db=%s X-API-Key=inline-secret",
+                secret_admin,
+                secret_store,
+                db_url,
+                extra={
+                    "event": "redaction_check",
+                    "fields": {"nested": {"token": secret_admin, "ok": True}},
+                },
+            )
+            try:
+                raise RuntimeError(f"boom with {secret_admin} and {db_url}")
+            except RuntimeError:
+                test_logger.exception("caught error")
+        finally:
+            reset_request_id(token)
+
+        lines = [line for line in stream.getvalue().splitlines() if line.strip()]
+        assert len(lines) == 2
+        payload = json.loads(lines[0])
+        assert payload["level"] == "INFO"
+        assert payload["logger"] == "tests.observability"
+        assert payload["service"] == "cloud_test"
+        assert payload["request_id"] == "req-abc-123"
+        assert payload["event"] == "redaction_check"
+        assert payload["timestamp"]
+        assert payload["fields"]["nested"]["ok"] is True
+
+        raw = stream.getvalue()
+        for secret in (secret_admin, secret_store, "dbpass123", "inline-secret"):
+            assert secret not in raw
+
+        exc_payload = json.loads(lines[1])
+        assert "exception" in exc_payload
+        assert secret_admin not in exc_payload["exception"]
+        assert "dbpass123" not in exc_payload["exception"]
+
+        assert "dbpass123" not in redact_sensitive_text(
+            "failed connecting to postgres://alice:dbpass123@host/db"
         )
+        assert normalize_request_id("bad header with spaces!") != "bad header with spaces!"
+        assert normalize_request_id("valid-req_01.ok") == "valid-req_01.ok"
+
+        # Formatter + filter also redact pre-rendered exc_text and direct request_id values.
+        record = logging.LogRecord(
+            name="direct",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="key=%s",
+            args=(secret_admin,),
+            exc_info=None,
+        )
+        record.exc_text = f"Traceback secret={secret_store}"
+        record.request_id = f"req-{secret_admin}"
+        assert SecretRedactionFilter().filter(record) is True
+        assert secret_store not in record.exc_text
+        assert secret_admin not in record.request_id
+        rendered = JsonLogFormatter().format(record)
+        assert secret_admin not in rendered
+        assert secret_store not in rendered
     finally:
-        reset_request_id(token)
-
-    lines = [line for line in stream.getvalue().splitlines() if line.strip()]
-    assert len(lines) == 1
-    payload = json.loads(lines[0])
-    assert payload["level"] == "INFO"
-    assert payload["logger"] == "tests.observability"
-    assert payload["service"] == "cloud_test"
-    assert payload["request_id"] == "req-abc-123"
-    assert payload["event"] == "redaction_check"
-    assert payload["timestamp"]
-    assert payload["fields"]["nested"]["ok"] is True
-
-    raw = stream.getvalue()
-    for secret in (secret_admin, secret_store, "dbpass123", "inline-secret"):
-        assert secret not in raw
-
-    assert "dbpass123" not in redact_sensitive_text(
-        "failed connecting to postgres://alice:dbpass123@host/db"
-    )
-    assert normalize_request_id("bad header with spaces!") != "bad header with spaces!"
-    assert normalize_request_id("valid-req_01.ok") == "valid-req_01.ok"
-
-    # Formatter + filter also preserve clean structure when used directly.
-    record = logging.LogRecord(
-        name="direct",
-        level=logging.WARNING,
-        pathname=__file__,
-        lineno=1,
-        msg="key=%s",
-        args=(secret_admin,),
-        exc_info=None,
-    )
-    assert SecretRedactionFilter().filter(record) is True
-    rendered = JsonLogFormatter().format(record)
-    assert secret_admin not in rendered
-
-    # Remove our test handler so other tests keep clean output.
-    root = logging.getLogger()
-    for handler in list(root.handlers):
-        if getattr(handler, "_inventory_rebalancing_handler", False):
-            root.removeHandler(handler)
+        # Always remove our test handler so other tests keep clean output.
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if getattr(handler, "_inventory_rebalancing_handler", False):
+                root.removeHandler(handler)
 
 
 def test_logging_and_health_config_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,9 +234,18 @@ def test_logging_and_health_config_helpers(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(ValueError):
         log_format()
 
+    # D-P11-1: logging_config resolvers also raise on explicit invalid non-empty values.
+    with pytest.raises(ValueError):
+        resolve_log_level("VERBOSE")
+    with pytest.raises(ValueError):
+        resolve_log_format("yaml")
+    assert resolve_log_level("") == "INFO"
+    assert resolve_log_format("", env_name="production") == "json"
+    assert resolve_log_format("", env_name="development") == "text"
+
 
 def test_request_id_header_and_detailed_health_in_memory(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = InMemoryStateStore()
     monkeypatch.setattr(cloud_main, "state", store)
@@ -244,6 +270,34 @@ def test_request_id_header_and_detailed_health_in_memory(
     # Valid incoming X-Request-ID is echoed verbatim.
     echoed = client.get("/health", headers={REQUEST_ID_HEADER: "trace-id-42"})
     assert echoed.headers[REQUEST_ID_HEADER] == "trace-id-42"
+
+    # Error paths (401 and 413) also carry X-Request-ID and emit matching http_request logs.
+    monkeypatch.setenv("ADMIN_API_KEY", "obs-admin-key")
+    monkeypatch.setenv("MAX_REQUEST_BODY_BYTES", "16")
+    err_client = TestClient(cloud_main.create_app())
+    with caplog.at_level(logging.INFO, logger="cloud_service.main"):
+        unauth_resp = err_client.get(
+            "/api/v1/health/detailed", headers={REQUEST_ID_HEADER: "trace-401-id"}
+        )
+        too_big = err_client.post(
+            "/api/v1/state",
+            content="x" * 100,
+            headers={REQUEST_ID_HEADER: "trace-413-id", "Content-Type": "application/json"},
+        )
+    assert unauth_resp.status_code == 401
+    assert unauth_resp.headers[REQUEST_ID_HEADER] == "trace-401-id"
+    assert too_big.status_code == 413
+    assert too_big.headers[REQUEST_ID_HEADER] == "trace-413-id"
+    logged_ids = {
+        getattr(rec, "request_id", None)
+        for rec in caplog.records
+        if getattr(rec, "event", None) == "http_request"
+    }
+    assert "trace-401-id" in logged_ids
+    assert "trace-413-id" in logged_ids
+
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("MAX_REQUEST_BODY_BYTES", raising=False)
 
     # Invalid incoming X-Request-ID is replaced.
     replaced = client.get("/health", headers={REQUEST_ID_HEADER: "bad value with spaces\n"})
@@ -321,6 +375,22 @@ def test_detailed_health_sqlite_and_degraded_db(
         assert degraded.status_code == 200
         assert degraded.json()["status"] == "degraded"
         assert degraded.json()["database_ok"] is False
+
+        # Partial read failure (store_last_seen succeeds, pending_approvals_count raises)
+        # must reset store entries so degraded payload never mixes OK stores with database_ok=False.
+        monkeypatch.setattr(sql_store, "database_health", lambda: ("sqlite", True))
+
+        def _boom() -> int:
+            raise RuntimeError("transient read error")
+
+        monkeypatch.setattr(sql_store, "pending_approvals_count", _boom)
+        partial = client.get("/api/v1/health/detailed")
+        assert partial.status_code == 200
+        pbody = partial.json()
+        assert pbody["status"] == "degraded"
+        assert pbody["database_ok"] is False
+        assert pbody["stores_reporting"] == []
+        assert all(entry["status"] == "MISSING" for entry in pbody["stores"])
     finally:
         sql_store.close()
 
@@ -347,6 +417,13 @@ def test_summarize_store_health_and_decision_note_redaction() -> None:
         [],
         "",
     )
+
+    # Non-numeric last_seen_seconds_ago degrades cleanly instead of raising ValueError.
+    bad_stale, bad_missing, bad_msg = summarize_store_health(
+        {"stores": [{"store_id": "S2", "status": "STALE", "last_seen_seconds_ago": "not-a-num"}]}
+    )
+    assert len(bad_stale) == 1 and bad_missing == []
+    assert "S2 (STALE, last seen stale)" in bad_msg
 
     # Phase 9 F-12 polish: secret echoed inside decision_note is redacted.
     secret = "admin-secret-xyz-999"
@@ -411,12 +488,12 @@ def test_dashboard_apptest_stale_and_missing_store_banners(
     assert any("S2 (STALE, last seen 112s ago)" in w.value for w in at.warning)
     assert any("pending approvals: 2" in c.value for c in at.caption)
 
-    # Missing store + DB failure trigger error banners.
+    # Missing store + DB failure + malformed pending_approvals_count render cleanly.
     health_state["payload"] = {
         "status": "degraded",
         "stale_threshold_seconds": 60,
         "database_ok": False,
-        "pending_approvals_count": 0,
+        "pending_approvals_count": "bad-int",
         "stores": [
             {"store_id": "S1", "status": "OK", "last_seen_seconds_ago": 1.0},
             {"store_id": "S3", "status": "MISSING"},

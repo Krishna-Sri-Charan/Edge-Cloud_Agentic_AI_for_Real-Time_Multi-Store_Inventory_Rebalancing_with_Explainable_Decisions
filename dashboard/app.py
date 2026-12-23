@@ -198,7 +198,10 @@ def _render_dashboard_body() -> None:
 
     pending_badge = ""
     if isinstance(detailed_health, dict):
-        pending_count = int(detailed_health.get("pending_approvals_count", 0))
+        try:
+            pending_count = max(0, int(detailed_health.get("pending_approvals_count", 0)))
+        except (TypeError, ValueError):
+            pending_count = 0
         if pending_count > 0:
             pending_badge = f"  |  pending approvals: {pending_count}"
     elif snapshot.get("pending_transfers"):
@@ -457,6 +460,10 @@ def _render_dashboard_body() -> None:
     with st.expander("Transfer history"):
         log = snapshot.get("transfer_log", [])
         if log:
+            st.caption(
+                "Showing the latest 25 transfers from /api/v1/snapshot; "
+                "query GET /api/v1/transfers?limit=N for full history."
+            )
             available_statuses = sorted({str(t.get("status", "-")) for t in log})
             if "history_status_filter" not in st.session_state:
                 st.session_state["history_status_filter"] = list(available_statuses)
