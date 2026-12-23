@@ -88,7 +88,11 @@ transfers = Table(
     Column("expected_benefit", Float, nullable=False, server_default="0"),
     Column("transfer_cost", Float, nullable=False, server_default="0"),
     Column("net_benefit", Float, nullable=False, server_default="0"),
-    Column("status", String(32), nullable=False, server_default="PENDING"),
+    Column("status", String(32), nullable=False, index=True, server_default="APPROVED"),
+    Column("decided_by", String(120), nullable=True),
+    Column("decided_at", String(40), nullable=True),
+    Column("decision_note", Text, nullable=True),
+    Column("expires_after_day", Integer, nullable=True),
     Column("payload", Text, nullable=False),
 )
 

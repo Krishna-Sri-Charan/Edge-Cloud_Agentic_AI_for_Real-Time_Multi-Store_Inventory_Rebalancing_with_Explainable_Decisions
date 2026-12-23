@@ -65,6 +65,33 @@ def try_fetch(url: str, path: str, key: str):
         return None, exc
 
 
+def post_decision(url: str, transfer_id: str, action: str, key: str, approver: str, note: str):
+    """Send an admin approval or rejection request and return (data, error_message)."""
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["X-API-Key"] = key
+    payload = {"approver": approver.strip(), "note": note.strip() or None}
+    try:
+        response = requests.post(
+            f"{url}/api/v1/transfers/{transfer_id}/{action}",
+            json=payload,
+            headers=headers,
+            timeout=10,
+        )
+        if 200 <= response.status_code < 300:
+            return response.json(), None
+        detail = ""
+        try:
+            body = response.json()
+            if isinstance(body, dict) and "detail" in body:
+                detail = str(body["detail"])
+        except ValueError:
+            detail = response.reason or ""
+        return None, f"HTTP {response.status_code}: {detail}" if detail else f"HTTP {response.status_code}"
+    except requests.RequestException as exc:
+        return None, str(exc)
+
+
 # --------------------------------------------------------------------------- #
 # Sidebar
 # --------------------------------------------------------------------------- #
@@ -81,6 +108,12 @@ key_override = st.sidebar.text_input(
     help="Optional runtime override for ADMIN_API_KEY (never displayed or logged).",
 )
 effective_admin_key = key_override.strip() or env_admin_key
+approver_name = st.sidebar.text_input(
+    "Approver name",
+    value=st.session_state.get("approver_name", "manager"),
+    help="Recorded in the transfer decision audit trail when approving or rejecting.",
+).strip()
+st.session_state["approver_name"] = approver_name
 auto = st.sidebar.checkbox("Auto-refresh", value=True)
 interval = st.sidebar.slider(
     "Refresh every (seconds)", 2, 30, int(cfg.dashboard.get("refresh_seconds", 5))
@@ -137,6 +170,17 @@ c3.metric("Excess lines", f"{kpis.get('excess_lines', 0):.0f}")
 c4.metric("Avg days of cover", f"{kpis.get('avg_days_of_cover', 0):.1f}")
 c5.metric("Units lost", f"{kpis.get('units_lost_to_stockouts', 0):,.0f}")
 c6.metric(f"Net benefit ({currency})", f"{kpis.get('net_benefit', 0):,.0f}")
+
+if (
+    kpis.get("transfers_proposed", 0)
+    or kpis.get("transfers_rejected", 0)
+    or kpis.get("transfers_expired", 0)
+):
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric("Pending approval", f"{kpis.get('transfers_proposed', 0):.0f}")
+    a2.metric("Approved / executed", f"{kpis.get('transfers_approved', 0):.0f}")
+    a3.metric("Rejected / expired", f"{kpis.get('transfers_rejected', 0):.0f} / {kpis.get('transfers_expired', 0):.0f}")
+    a4.metric("Approval rate", f"{kpis.get('approval_rate', 0):.1f}%")
 
 # --------------------------------------------------------------------------- #
 # Alerts
@@ -237,6 +281,71 @@ if not row.empty:
         right.success("No stockout forecast in this horizon")
 
 # --------------------------------------------------------------------------- #
+# Pending approvals (explainability-first human gate, Phase 8 / D4)
+# --------------------------------------------------------------------------- #
+pending_transfers = snapshot.get("pending_transfers", [])
+if pending_transfers:
+    st.subheader(f"Pending approvals ({len(pending_transfers)})")
+    st.caption(
+        "Review each explanation before deciding. Decisions require ADMIN_API_KEY "
+        "and are recorded permanently in the cloud audit trail."
+    )
+    for t in pending_transfers:
+        tid = t["transfer_id"]
+        exp_day = t.get("expires_after_day")
+        exp_label = f" | expires after day {exp_day}" if exp_day is not None else ""
+        with st.expander(
+            f"[PROPOSED] {t['headline']}  -  net benefit {t['net_benefit']:,.0f} {currency}{exp_label}",
+            expanded=True,
+        ):
+            for line in t["explanation"]:
+                st.markdown(f"- {line}")
+            m1, m2, m3 = st.columns(3)
+            m1.metric(
+                "Receiver cover",
+                f"{t['receiver_cover_after']:.1f} d",
+                f"{t['receiver_cover_after'] - t['receiver_cover_before']:+.1f}",
+            )
+            m2.metric(
+                "Donor cover",
+                f"{t['donor_cover_after']:.1f} d",
+                f"{t['donor_cover_after'] - t['donor_cover_before']:+.1f}",
+                delta_color="inverse",
+            )
+            m3.metric(f"Transfer cost ({currency})", f"{t['transfer_cost']:,.0f}")
+            st.caption("Reason codes: " + ", ".join(t["reason_codes"]))
+
+            # Decision controls are intentionally placed AFTER the explanation text.
+            st.divider()
+            note = st.text_input(
+                "Decision note (optional)",
+                key=f"note_{tid}",
+                max_chars=500,
+                placeholder="e.g. Verified shelf count / supplier truck already en route",
+            )
+            b1, b2 = st.columns(2)
+            if b1.button("Approve", key=f"approve_{tid}", type="primary"):
+                if not approver_name:
+                    st.warning("Enter an Approver name in the sidebar before approving.")
+                else:
+                    _, err = post_decision(cloud_url, tid, "approve", effective_admin_key, approver_name, note)
+                    if err:
+                        st.error(f"Could not approve {tid}: {err}")
+                    else:
+                        st.cache_data.clear()
+                        st.rerun()
+            if b2.button("Reject", key=f"reject_{tid}"):
+                if not approver_name:
+                    st.warning("Enter an Approver name in the sidebar before rejecting.")
+                else:
+                    _, err = post_decision(cloud_url, tid, "reject", effective_admin_key, approver_name, note)
+                    if err:
+                        st.error(f"Could not reject {tid}: {err}")
+                    else:
+                        st.cache_data.clear()
+                        st.rerun()
+
+# --------------------------------------------------------------------------- #
 # Recommendations with explanations
 # --------------------------------------------------------------------------- #
 st.subheader("Recommended transfers")
@@ -284,8 +393,14 @@ with st.expander("Transfer history"):
             pd.DataFrame(
                 [
                     {
-                        "Day": t["sim_day"], "From": t["from_store_id"], "To": t["to_store_id"],
-                        "Product": t["product_name"], "Qty": t["quantity"], "Status": t["status"],
+                        "Day": t["sim_day"],
+                        "From": t["from_store_id"],
+                        "To": t["to_store_id"],
+                        "Product": t["product_name"],
+                        "Qty": t["quantity"],
+                        "Status": t["status"],
+                        "Decided by": t.get("decided_by") or "-",
+                        "Note": t.get("decision_note") or "",
                     }
                     for t in log
                 ]

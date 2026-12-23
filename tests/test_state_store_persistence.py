@@ -39,6 +39,7 @@ from common.schemas import (
     StockStatus,
     StoreStateUpdate,
     TransferRecommendation,
+    TransferStatus,
 )
 
 
@@ -91,7 +92,7 @@ def _make_transfer(
         net_benefit=340.0,
         headline=f"Move {qty} P01 {from_store}->{to_store}",
         explanation=["Test explanation line"],
-        status="PENDING",
+        status=TransferStatus.APPROVED,
     )
 
 

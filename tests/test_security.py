@@ -35,9 +35,13 @@ def _configure_all_keys(monkeypatch: pytest.MonkeyPatch, env: str = "development
     monkeypatch.setenv("API_KEY", "")
 
 
-def _seed_transfer(transfer_id: str = "TX-S3-S1") -> TransferRecommendation:
-    """Seed one S3 -> S1 transfer so ownership checks on /received are exercised."""
-    from common.schemas import CoordinationResult
+def _seed_transfer(
+    transfer_id: str = "TX-S3-S1",
+    *,
+    status: str = "APPROVED",
+) -> TransferRecommendation:
+    """Seed one S3 -> S1 transfer so ownership and approval checks are exercised."""
+    from common.schemas import CoordinationResult, TransferStatus
 
     rec = TransferRecommendation(
         transfer_id=transfer_id,
@@ -49,6 +53,7 @@ def _seed_transfer(transfer_id: str = "TX-S3-S1") -> TransferRecommendation:
         product_id="P01",
         product_name="Toned Milk 1L",
         quantity=12,
+        status=TransferStatus(status),
     )
     cloud_main.state.register_result(CoordinationResult(sim_day=1, transfers=[rec]))
     return rec
@@ -118,6 +123,16 @@ AUTH_MATRIX = [
     # Admin-only write endpoints
     ("POST", "/api/v1/coordinate", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
     ("POST", "/api/v1/reset", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
+    (
+        "POST",
+        "/api/v1/transfers/TX-S3-S1/approve",
+        {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "donor_s3": 401, "admin": 200},
+    ),
+    (
+        "POST",
+        "/api/v1/transfers/TX-S3-S1/reject",
+        {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "donor_s3": 401, "admin": 200},
+    ),
 ]
 
 
@@ -136,10 +151,12 @@ def test_endpoint_auth_matrix(
 
     for case, expected_status in expected_by_case.items():
         cloud_main.state.reset()
-        # Seed S1 state/metrics and one S3->S1 transfer so /coordinate and /received return 200.
+        # Seed S1 state/metrics and one S3->S1 transfer so /coordinate, /received, and approval routes return 200.
         if path in ("/api/v1/coordinate", "/api/v1/transfers/TX-S3-S1/received"):
             client.post("/api/v1/state", json=make_state_payload("S1"), headers={"X-API-Key": S1_KEY})
             _seed_transfer("TX-S3-S1")
+        elif path in ("/api/v1/transfers/TX-S3-S1/approve", "/api/v1/transfers/TX-S3-S1/reject"):
+            _seed_transfer("TX-S3-S1", status="PROPOSED")
 
         kwargs: dict = {"headers": _auth_header(case)}
         if path == "/api/v1/state":
@@ -148,6 +165,8 @@ def test_endpoint_auth_matrix(
             kwargs["json"] = _sample_sales_payload("S1")
         elif path == "/api/v1/forecast":
             kwargs["json"] = _sample_forecast_payload("S1")
+        elif path in ("/api/v1/transfers/TX-S3-S1/approve", "/api/v1/transfers/TX-S3-S1/reject"):
+            kwargs["json"] = {"approver": "alice", "note": "Reviewed explanation"}
 
         resp = client.request(method, path, **kwargs)
         assert resp.status_code == expected_status, (

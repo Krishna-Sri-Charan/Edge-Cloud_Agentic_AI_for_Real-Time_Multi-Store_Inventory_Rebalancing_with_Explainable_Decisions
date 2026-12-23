@@ -47,8 +47,43 @@ from common.schemas import (
     SalesEvent,
     StoreStateUpdate,
     TransferRecommendation,
+    TransferStatus,
     utc_now,
 )
+
+# Transfers authorized to be delivered to donor and receiver edge nodes.
+# Both APPROVED (first store poll) and DISPATCHED (second store poll) remain
+# claimable once per store via delivery_log.
+_DELIVERABLE_STATUSES = (
+    TransferStatus.APPROVED.value,
+    TransferStatus.DISPATCHED.value,
+)
+_EXECUTED_STATUSES = (
+    TransferStatus.APPROVED.value,
+    TransferStatus.DISPATCHED.value,
+    TransferStatus.RECEIVED.value,
+)
+
+
+def _status_value(status: str | TransferStatus) -> str:
+    return status.value if isinstance(status, TransferStatus) else str(status)
+
+
+def _compute_approval_kpis(transfer_items: List[TransferRecommendation]) -> Dict[str, float]:
+    """Compute status-split transfer counts and acceptance rate (Decision A4)."""
+    proposed = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.PROPOSED.value)
+    approved_exec = sum(1 for t in transfer_items if _status_value(t.status) in _EXECUTED_STATUSES)
+    rejected = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.REJECTED.value)
+    expired = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.EXPIRED.value)
+    decided = approved_exec + rejected
+    approval_rate = round(100.0 * approved_exec / decided, 2) if decided > 0 else 0.0
+    return {
+        "transfers_proposed": float(proposed),
+        "transfers_approved": float(approved_exec),
+        "transfers_rejected": float(rejected),
+        "transfers_expired": float(expired),
+        "approval_rate": approval_rate,
+    }
 
 # Deterministic PostgreSQL advisory lock key for serializing coordination rounds.
 # Uses CRC32 (never Python's randomized built-in hash()).
@@ -89,8 +124,21 @@ class StateStoreProtocol(Protocol):
     ) -> Optional[CoordinationResult]: ...
     def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]: ...
     def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]: ...
+    def record_decision(
+        self,
+        transfer_id: str,
+        new_status: TransferStatus,
+        *,
+        approver: str,
+        note: Optional[str] = None,
+        current_sim_day: Optional[int] = None,
+    ) -> tuple[str, Optional[TransferRecommendation]]: ...
+    def expire_stale_transfers(self, current_sim_day: int) -> int: ...
+    def mark_received_status(self, transfer_id: str) -> str: ...
     def mark_received(self, transfer_id: str) -> bool: ...
-    def recent_transfers(self, limit: int = 50) -> List[TransferRecommendation]: ...
+    def recent_transfers(
+        self, limit: int = 50, status: Optional[str] = None
+    ) -> List[TransferRecommendation]: ...
     def current_alerts(self) -> List[Alert]: ...
     def kpis(self) -> Dict[str, float]: ...
     def upsert_sales(self, store_id: str, events: List[SalesEvent]) -> int: ...
@@ -214,14 +262,15 @@ class InMemoryStateStore:
 
     # -------------------------------------------------------------- transfers
     def register_result(self, result: CoordinationResult) -> None:
-        """Store a coordination round and queue its transfers for both stores."""
+        """Store a coordination round and queue deliverable transfers for both stores."""
         with self._lock:
             self._last_result = result
             self._last_coordinated_day = result.sim_day
             for transfer in result.transfers:
                 self.transfer_log[transfer.transfer_id] = transfer
-                self.undelivered[transfer.from_store_id].append(transfer.transfer_id)
-                self.undelivered[transfer.to_store_id].append(transfer.transfer_id)
+                if _status_value(transfer.status) in _DELIVERABLE_STATUSES:
+                    self.undelivered[transfer.from_store_id].append(transfer.transfer_id)
+                    self.undelivered[transfer.to_store_id].append(transfer.transfer_id)
 
     def coordinate_once(
         self,
@@ -241,34 +290,100 @@ class InMemoryStateStore:
 
     def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]:
         """
-        Return transfers this store has not seen yet, and mark them delivered.
+        Return authorized transfers this store has not seen yet, and mark them delivered.
 
-        Each edge node receives every transfer exactly once, so applying them to
-        local inventory is safe (no double counting).
+        Only APPROVED (first store) and DISPATCHED (second store) transfers are
+        eligible. PROPOSED, REJECTED, and EXPIRED transfers are never returned.
         """
         with self._lock:
             ids = self.undelivered.pop(store_id, [])
-            found = [self.transfer_log[i] for i in ids if i in self.transfer_log]
+            found = [
+                self.transfer_log[i]
+                for i in ids
+                if i in self.transfer_log
+                and _status_value(self.transfer_log[i].status) in _DELIVERABLE_STATUSES
+            ]
             for t in found:
-                if t.status == "PENDING":
-                    t.status = "DISPATCHED"
+                if _status_value(t.status) == TransferStatus.APPROVED.value:
+                    t.status = TransferStatus.DISPATCHED
             return found
 
     def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]:
         with self._lock:
             return self.transfer_log.get(transfer_id)
 
-    def mark_received(self, transfer_id: str) -> bool:
+    def record_decision(
+        self,
+        transfer_id: str,
+        new_status: TransferStatus,
+        *,
+        approver: str,
+        note: Optional[str] = None,
+        current_sim_day: Optional[int] = None,
+    ) -> tuple[str, Optional[TransferRecommendation]]:
+        if new_status not in (TransferStatus.APPROVED, TransferStatus.REJECTED):
+            raise ValueError(f"Unsupported decision status: {new_status}")
         with self._lock:
             transfer = self.transfer_log.get(transfer_id)
             if transfer is None:
-                return False
-            transfer.status = "RECEIVED"
-            return True
+                return "not_found", None
+            if _status_value(transfer.status) != TransferStatus.PROPOSED.value:
+                return "invalid_state", transfer
+            effective_day = self._sim_day if current_sim_day is None else current_sim_day
+            if (
+                new_status == TransferStatus.APPROVED
+                and transfer.expires_after_day is not None
+                and effective_day > transfer.expires_after_day
+            ):
+                transfer.status = TransferStatus.EXPIRED
+                return "expired", transfer
+            transfer.status = new_status
+            transfer.decided_by = approver
+            transfer.decided_at = utc_now()
+            transfer.decision_note = note
+            if new_status == TransferStatus.APPROVED:
+                self.undelivered[transfer.from_store_id].append(transfer.transfer_id)
+                self.undelivered[transfer.to_store_id].append(transfer.transfer_id)
+            return "ok", transfer
 
-    def recent_transfers(self, limit: int = 50) -> List[TransferRecommendation]:
+    def expire_stale_transfers(self, current_sim_day: int) -> int:
         with self._lock:
-            return list(self.transfer_log.values())[-limit:][::-1]
+            count = 0
+            for transfer in self.transfer_log.values():
+                if (
+                    _status_value(transfer.status) == TransferStatus.PROPOSED.value
+                    and transfer.expires_after_day is not None
+                    and current_sim_day > transfer.expires_after_day
+                ):
+                    transfer.status = TransferStatus.EXPIRED
+                    count += 1
+            return count
+
+    def mark_received_status(self, transfer_id: str) -> str:
+        with self._lock:
+            transfer = self.transfer_log.get(transfer_id)
+            if transfer is None:
+                return "not_found"
+            current = _status_value(transfer.status)
+            if current == TransferStatus.RECEIVED.value:
+                return "ok"
+            if current not in _DELIVERABLE_STATUSES:
+                return "invalid_state"
+            transfer.status = TransferStatus.RECEIVED
+            return "ok"
+
+    def mark_received(self, transfer_id: str) -> bool:
+        return self.mark_received_status(transfer_id) == "ok"
+
+    def recent_transfers(
+        self, limit: int = 50, status: Optional[str] = None
+    ) -> List[TransferRecommendation]:
+        with self._lock:
+            items = list(self.transfer_log.values())
+            if status is not None:
+                wanted = _status_value(status)
+                items = [t for t in items if _status_value(t.status) == wanted]
+            return items[-limit:][::-1]
 
     def current_alerts(self) -> List[Alert]:
         with self._lock:
@@ -279,13 +394,14 @@ class InMemoryStateStore:
         with self._lock:
             metrics = self.all_metrics()
             transfer_items = list(self.transfer_log.values())
+            executed = [t for t in transfer_items if _status_value(t.status) in _EXECUTED_STATUSES]
 
             total_units = sum(m.available for m in metrics)
             shortages = sum(1 for m in metrics if m.status.value == "SHORTAGE")
             excesses = sum(1 for m in metrics if m.status.value == "EXCESS")
             covers = [m.days_of_cover for m in metrics if m.days_of_cover < 900]
 
-            return {
+            result = {
                 "sim_day": float(self._sim_day),
                 "stores_reporting": float(len(self.latest_state)),
                 "sku_lines": float(len(metrics)),
@@ -294,12 +410,14 @@ class InMemoryStateStore:
                 "excess_lines": float(excesses),
                 "avg_days_of_cover": round(sum(covers) / len(covers), 2) if covers else 0.0,
                 "transfers_recommended": float(len(transfer_items)),
-                "units_transferred": float(sum(t.quantity for t in transfer_items)),
-                "transfer_cost": round(sum(t.transfer_cost for t in transfer_items), 2),
-                "expected_benefit": round(sum(t.expected_benefit for t in transfer_items), 2),
-                "net_benefit": round(sum(t.net_benefit for t in transfer_items), 2),
+                "units_transferred": float(sum(t.quantity for t in executed)),
+                "transfer_cost": round(sum(t.transfer_cost for t in executed), 2),
+                "expected_benefit": round(sum(t.expected_benefit for t in executed), 2),
+                "net_benefit": round(sum(t.net_benefit for t in executed), 2),
                 "units_lost_to_stockouts": float(self._total_units_lost),
             }
+            result.update(_compute_approval_kpis(transfer_items))
+            return result
 
     # ------------------------------------------------------------------ sales
     def upsert_sales(self, store_id: str, events: List[SalesEvent]) -> int:
@@ -398,12 +516,38 @@ class SqlStateStore:
         return conn.execute(stmt).mappings().one()
 
     @staticmethod
-    def _hydrate_transfer(payload_json: str, status: str) -> TransferRecommendation:
+    def _hydrate_transfer(row) -> TransferRecommendation:
+        payload_json = row["payload"]
+        # Normalize legacy pre-Phase-8 serialized PENDING status before strict enum validation.
+        if '"PENDING"' in payload_json:
+            parsed = json.loads(payload_json)
+            if isinstance(parsed, dict) and parsed.get("status") == "PENDING":
+                parsed["status"] = TransferStatus.APPROVED.value
+                payload_json = json.dumps(parsed)
         rec = TransferRecommendation.model_validate_json(payload_json)
-        # Keep the indexed status column authoritative over the serialized copy.
-        if rec.status != status:
-            rec.status = status
+        # Keep indexed DB columns authoritative over the serialized JSON copy.
+        rec.status = TransferStatus(str(row["status"]))
+        if "decided_by" in row:
+            rec.decided_by = row["decided_by"]
+        if "decided_at" in row:
+            rec.decided_at = datetime.fromisoformat(row["decided_at"]) if row["decided_at"] else None
+        if "decision_note" in row:
+            rec.decision_note = row["decision_note"]
+        if "expires_after_day" in row:
+            rec.expires_after_day = row["expires_after_day"]
         return rec
+
+    @staticmethod
+    def _transfer_select_columns():
+        return (
+            transfers.c.transfer_id,
+            transfers.c.status,
+            transfers.c.decided_by,
+            transfers.c.decided_at,
+            transfers.c.decision_note,
+            transfers.c.expires_after_day,
+            transfers.c.payload,
+        )
 
     def _load_all_metrics(self, conn) -> List[ProductMetrics]:
         rows = conn.execute(
@@ -439,14 +583,11 @@ class SqlStateStore:
         hydrated_transfers: List[TransferRecommendation] = []
         if transfer_ids:
             t_rows = conn.execute(
-                select(transfers.c.transfer_id, transfers.c.status, transfers.c.payload).where(
+                select(*self._transfer_select_columns()).where(
                     transfers.c.transfer_id.in_(transfer_ids)
                 )
             ).mappings().all()
-            by_id = {
-                row["transfer_id"]: self._hydrate_transfer(row["payload"], row["status"])
-                for row in t_rows
-            }
+            by_id = {row["transfer_id"]: self._hydrate_transfer(row) for row in t_rows}
             hydrated_transfers = [by_id[tid] for tid in transfer_ids if tid in by_id]
 
         alerts = [Alert.model_validate(a) for a in json.loads(run_row["alerts_json"])]
@@ -477,7 +618,11 @@ class SqlStateStore:
                     expected_benefit=transfer.expected_benefit,
                     transfer_cost=transfer.transfer_cost,
                     net_benefit=transfer.net_benefit,
-                    status=transfer.status,
+                    status=_status_value(transfer.status),
+                    decided_by=transfer.decided_by,
+                    decided_at=transfer.decided_at.isoformat() if transfer.decided_at else None,
+                    decision_note=transfer.decision_note,
+                    expires_after_day=transfer.expires_after_day,
                     payload=transfer.model_dump_json(),
                 )
                 # Never silently overwrite an existing transfer audit record.
@@ -669,12 +814,11 @@ class SqlStateStore:
 
     def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]:
         """
-        Atomically claim and return undelivered transfers for ``store_id``.
+        Atomically claim and return undelivered authorized transfers for ``store_id``.
 
-        Inserts into ``delivery_log`` with ``ON CONFLICT DO NOTHING RETURNING``
-        inside the same transaction that reads the transfers and advances
-        ``PENDING -> DISPATCHED``. Neither restarts nor concurrent calls can
-        deliver the same transfer twice to one store.
+        Filters to ``status IN ('APPROVED', 'DISPATCHED')`` so PROPOSED, REJECTED,
+        and EXPIRED transfers never reach an edge, while both donor and receiver
+        claim an APPROVED transfer exactly once via ``delivery_log``.
         """
         now_iso = utc_now().isoformat()
         with self._lock:
@@ -687,6 +831,7 @@ class SqlStateStore:
                         (transfers.c.from_store_id == store_id)
                         | (transfers.c.to_store_id == store_id)
                     )
+                    .where(transfers.c.status.in_(_DELIVERABLE_STATUSES))
                     .where(
                         ~select(1)
                         .select_from(delivery_log)
@@ -722,25 +867,24 @@ class SqlStateStore:
                     return []
 
                 rows = conn.execute(
-                    select(
-                        transfers.c.transfer_id,
-                        transfers.c.status,
-                        transfers.c.payload,
-                    )
+                    select(*self._transfer_select_columns())
                     .where(transfers.c.transfer_id.in_(claimed_ids))
                     .order_by(transfers.c.seq.asc())
                 ).mappings().all()
 
                 out: List[TransferRecommendation] = []
                 for row in rows:
-                    rec = self._hydrate_transfer(row["payload"], row["status"])
-                    if rec.status == "PENDING":
-                        rec.status = "DISPATCHED"
+                    rec = self._hydrate_transfer(row)
+                    if rec.status == TransferStatus.APPROVED:
+                        rec.status = TransferStatus.DISPATCHED
                         conn.execute(
                             sa_update(transfers)
                             .where(transfers.c.transfer_id == rec.transfer_id)
-                            .where(transfers.c.status == "PENDING")
-                            .values(status="DISPATCHED", payload=rec.model_dump_json())
+                            .where(transfers.c.status == TransferStatus.APPROVED.value)
+                            .values(
+                                status=TransferStatus.DISPATCHED.value,
+                                payload=rec.model_dump_json(),
+                            )
                         )
                     out.append(rec)
                 return out
@@ -749,7 +893,7 @@ class SqlStateStore:
         with self._engine.connect() as conn:
             row = (
                 conn.execute(
-                    select(transfers.c.status, transfers.c.payload).where(
+                    select(*self._transfer_select_columns()).where(
                         transfers.c.transfer_id == transfer_id
                     )
                 )
@@ -758,37 +902,151 @@ class SqlStateStore:
             )
             if row is None:
                 return None
-            return self._hydrate_transfer(row["payload"], row["status"])
+            return self._hydrate_transfer(row)
 
-    def mark_received(self, transfer_id: str) -> bool:
+    def record_decision(
+        self,
+        transfer_id: str,
+        new_status: TransferStatus,
+        *,
+        approver: str,
+        note: Optional[str] = None,
+        current_sim_day: Optional[int] = None,
+    ) -> tuple[str, Optional[TransferRecommendation]]:
+        """Atomically approve or reject a PROPOSED transfer (guarding double-decisions)."""
+        if new_status not in (TransferStatus.APPROVED, TransferStatus.REJECTED):
+            raise ValueError(f"Unsupported decision status: {new_status}")
+        now_dt = utc_now()
+        now_iso = now_dt.isoformat()
         with self._lock:
             with self._engine.begin() as conn:
-                stmt = select(transfers.c.status, transfers.c.payload).where(
+                stmt = select(*self._transfer_select_columns()).where(
                     transfers.c.transfer_id == transfer_id
                 )
                 if self._dialect == "postgresql":
                     stmt = stmt.with_for_update()
                 row = conn.execute(stmt).mappings().first()
                 if row is None:
-                    return False
-                rec = self._hydrate_transfer(row["payload"], row["status"])
-                rec.status = "RECEIVED"
+                    return "not_found", None
+                rec = self._hydrate_transfer(row)
+                if rec.status != TransferStatus.PROPOSED:
+                    return "invalid_state", rec
+
+                if current_sim_day is None:
+                    runtime = self._load_runtime_row(conn)
+                    effective_day = int(runtime["sim_day"])
+                else:
+                    effective_day = int(current_sim_day)
+
+                if (
+                    new_status == TransferStatus.APPROVED
+                    and rec.expires_after_day is not None
+                    and effective_day > rec.expires_after_day
+                ):
+                    rec.status = TransferStatus.EXPIRED
+                    conn.execute(
+                        sa_update(transfers)
+                        .where(transfers.c.transfer_id == transfer_id)
+                        .where(transfers.c.status == TransferStatus.PROPOSED.value)
+                        .values(
+                            status=TransferStatus.EXPIRED.value,
+                            payload=rec.model_dump_json(),
+                        )
+                    )
+                    return "expired", rec
+
+                rec.status = new_status
+                rec.decided_by = approver
+                rec.decided_at = now_dt
+                rec.decision_note = note
+                result = conn.execute(
+                    sa_update(transfers)
+                    .where(transfers.c.transfer_id == transfer_id)
+                    .where(transfers.c.status == TransferStatus.PROPOSED.value)
+                    .values(
+                        status=new_status.value,
+                        decided_by=approver,
+                        decided_at=now_iso,
+                        decision_note=note,
+                        payload=rec.model_dump_json(),
+                    )
+                )
+                if result.rowcount != 1:
+                    latest = conn.execute(stmt).mappings().first()
+                    return "invalid_state", self._hydrate_transfer(latest) if latest else None
+                return "ok", rec
+
+    def expire_stale_transfers(self, current_sim_day: int) -> int:
+        """Transition expired PROPOSED transfers to EXPIRED atomically."""
+        with self._lock:
+            with self._engine.begin() as conn:
+                stmt = (
+                    select(*self._transfer_select_columns())
+                    .where(transfers.c.status == TransferStatus.PROPOSED.value)
+                    .where(transfers.c.expires_after_day.is_not(None))
+                    .where(transfers.c.expires_after_day < int(current_sim_day))
+                )
+                if self._dialect == "postgresql":
+                    stmt = stmt.with_for_update()
+                rows = conn.execute(stmt).mappings().all()
+                count = 0
+                for row in rows:
+                    rec = self._hydrate_transfer(row)
+                    rec.status = TransferStatus.EXPIRED
+                    res = conn.execute(
+                        sa_update(transfers)
+                        .where(transfers.c.transfer_id == rec.transfer_id)
+                        .where(transfers.c.status == TransferStatus.PROPOSED.value)
+                        .values(
+                            status=TransferStatus.EXPIRED.value,
+                            payload=rec.model_dump_json(),
+                        )
+                    )
+                    if res.rowcount == 1:
+                        count += 1
+                return count
+
+    def mark_received_status(self, transfer_id: str) -> str:
+        with self._lock:
+            with self._engine.begin() as conn:
+                stmt = select(*self._transfer_select_columns()).where(
+                    transfers.c.transfer_id == transfer_id
+                )
+                if self._dialect == "postgresql":
+                    stmt = stmt.with_for_update()
+                row = conn.execute(stmt).mappings().first()
+                if row is None:
+                    return "not_found"
+                rec = self._hydrate_transfer(row)
+                if rec.status == TransferStatus.RECEIVED:
+                    return "ok"
+                if rec.status.value not in _DELIVERABLE_STATUSES:
+                    return "invalid_state"
+                rec.status = TransferStatus.RECEIVED
                 conn.execute(
                     sa_update(transfers)
                     .where(transfers.c.transfer_id == transfer_id)
-                    .values(status="RECEIVED", payload=rec.model_dump_json())
+                    .values(
+                        status=TransferStatus.RECEIVED.value,
+                        payload=rec.model_dump_json(),
+                    )
                 )
-                return True
+                return "ok"
 
-    def recent_transfers(self, limit: int = 50) -> List[TransferRecommendation]:
+    def mark_received(self, transfer_id: str) -> bool:
+        return self.mark_received_status(transfer_id) == "ok"
+
+    def recent_transfers(
+        self, limit: int = 50, status: Optional[str] = None
+    ) -> List[TransferRecommendation]:
         with self._engine.connect() as conn:
-            stmt = select(transfers.c.status, transfers.c.payload).order_by(
-                transfers.c.seq.desc()
-            )
+            stmt = select(*self._transfer_select_columns()).order_by(transfers.c.seq.desc())
+            if status is not None:
+                stmt = stmt.where(transfers.c.status == _status_value(status))
             if limit > 0:
                 stmt = stmt.limit(limit)
             rows = conn.execute(stmt).mappings().all()
-            return [self._hydrate_transfer(r["payload"], r["status"]) for r in rows]
+            return [self._hydrate_transfer(r) for r in rows]
 
     def current_alerts(self) -> List[Alert]:
         with self._engine.connect() as conn:
@@ -817,8 +1075,23 @@ class SqlStateStore:
                     func.coalesce(func.sum(transfers.c.transfer_cost), 0.0),
                     func.coalesce(func.sum(transfers.c.expected_benefit), 0.0),
                     func.coalesce(func.sum(transfers.c.net_benefit), 0.0),
-                )
+                ).where(transfers.c.status.in_(_EXECUTED_STATUSES))
             ).one()
+            total_recommended = conn.execute(
+                select(func.count(transfers.c.transfer_id))
+            ).scalar_one()
+            status_rows = conn.execute(
+                select(transfers.c.status, func.count(transfers.c.transfer_id)).group_by(
+                    transfers.c.status
+                )
+            ).all()
+            by_status = {str(s): int(c) for s, c in status_rows}
+            proposed = by_status.get(TransferStatus.PROPOSED.value, 0)
+            approved_exec = sum(by_status.get(s, 0) for s in _EXECUTED_STATUSES)
+            rejected = by_status.get(TransferStatus.REJECTED.value, 0)
+            expired = by_status.get(TransferStatus.EXPIRED.value, 0)
+            decided = approved_exec + rejected
+            approval_rate = round(100.0 * approved_exec / decided, 2) if decided > 0 else 0.0
 
             total_units = sum(m.available for m in metrics)
             shortages = sum(1 for m in metrics if m.status.value == "SHORTAGE")
@@ -833,12 +1106,17 @@ class SqlStateStore:
                 "shortage_lines": float(shortages),
                 "excess_lines": float(excesses),
                 "avg_days_of_cover": round(sum(covers) / len(covers), 2) if covers else 0.0,
-                "transfers_recommended": float(agg[0]),
+                "transfers_recommended": float(total_recommended),
                 "units_transferred": float(agg[1]),
                 "transfer_cost": round(float(agg[2]), 2),
                 "expected_benefit": round(float(agg[3]), 2),
                 "net_benefit": round(float(agg[4]), 2),
                 "units_lost_to_stockouts": float(runtime["total_units_lost"]),
+                "transfers_proposed": float(proposed),
+                "transfers_approved": float(approved_exec),
+                "transfers_rejected": float(rejected),
+                "transfers_expired": float(expired),
+                "approval_rate": approval_rate,
             }
 
     # ------------------------------------------------------------------ sales

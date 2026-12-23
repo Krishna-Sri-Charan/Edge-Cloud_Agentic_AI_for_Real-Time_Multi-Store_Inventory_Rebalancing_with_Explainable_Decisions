@@ -58,6 +58,8 @@ from common.config import (
 from common.schemas import (
     Alert,
     CoordinationResult,
+    DecisionRequest,
+    DecisionResponse,
     ForecastRequest,
     ForecastResponse,
     ProductMetrics,
@@ -67,6 +69,7 @@ from common.schemas import (
     StateUpdateResponse,
     StoreStateUpdate,
     TransferRecommendation,
+    TransferStatus,
     utc_now,
 )
 from ml_models.forecaster import DemandForecaster
@@ -204,6 +207,20 @@ def evaluate_store(update: StoreStateUpdate) -> List[ProductMetrics]:
     return agent.evaluate_all(update.products, update.as_of_date)
 
 
+def _apply_approval_policy(result: CoordinationResult, sim_day: int) -> CoordinationResult:
+    """Stamp initial transfer status and optional expiry from policy.require_approval."""
+    if cfg.policy.require_approval:
+        expiry = sim_day + cfg.policy.approval_expiry_days
+        for transfer in result.transfers:
+            transfer.status = TransferStatus.PROPOSED
+            transfer.expires_after_day = expiry
+    else:
+        for transfer in result.transfers:
+            transfer.status = TransferStatus.APPROVED
+            transfer.expires_after_day = None
+    return result
+
+
 def maybe_coordinate(sim_day: int) -> Optional[CoordinationResult]:
     """
     Run the Coordinator once per simulated day, after every store has reported.
@@ -217,7 +234,9 @@ def maybe_coordinate(sim_day: int) -> Optional[CoordinationResult]:
     return state.coordinate_once(
         sim_day=sim_day,
         expected_stores=cfg.store_ids,
-        coordinate_fn=lambda metrics: coordinator.coordinate(metrics, sim_day=sim_day),
+        coordinate_fn=lambda metrics: _apply_approval_policy(
+            coordinator.coordinate(metrics, sim_day=sim_day), sim_day
+        ),
     )
 
 
@@ -276,6 +295,7 @@ def register_routes(application: FastAPI) -> None:
         """
         validate_store_update(update)
         state.record_state(update)
+        state.expire_stale_transfers(update.sim_day)
         metrics = evaluate_store(update)
         state.record_metrics(update.store_id, metrics)
 
@@ -354,7 +374,9 @@ def register_routes(application: FastAPI) -> None:
         metrics = state.all_metrics()
         if not metrics:
             raise HTTPException(status_code=409, detail="No store has reported yet")
-        result = coordinator.coordinate(metrics, sim_day=state.sim_day)
+        result = _apply_approval_policy(
+            coordinator.coordinate(metrics, sim_day=state.sim_day), state.sim_day
+        )
         state.register_result(result)
         return result
 
@@ -472,15 +494,112 @@ def register_routes(application: FastAPI) -> None:
         return state.last_result.transfers if state.last_result else []
 
     @application.get("/api/v1/transfers", response_model=List[TransferRecommendation], tags=["dashboard"])
-    def get_transfer_log(limit: int = 50, _: None = Depends(require_admin_read)):
-        """Full transfer history, newest first."""
-        return state.recent_transfers(limit)
+    def get_transfer_log(
+        limit: int = 50,
+        status: Optional[TransferStatus] = None,
+        _: None = Depends(require_admin_read),
+    ):
+        """Full transfer history, newest first, optionally filtered by status."""
+        return state.recent_transfers(limit, status=status.value if status else None)
+
+    @application.post(
+        "/api/v1/transfers/{transfer_id}/approve",
+        response_model=DecisionResponse,
+        tags=["approval"],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            404: {"description": "Unknown transfer"},
+            409: {"description": "Transfer is not PROPOSED or has expired"},
+            422: {"description": "Validation error"},
+            503: {"description": "ADMIN_API_KEY is not configured"},
+        },
+    )
+    def approve_transfer(
+        transfer_id: str,
+        decision: DecisionRequest,
+        _: None = Depends(require_admin),
+    ):
+        """Approve a PROPOSED transfer so donor and receiver edges may execute it."""
+        outcome, transfer = state.record_decision(
+            transfer_id,
+            TransferStatus.APPROVED,
+            approver=decision.approver,
+            note=decision.note,
+            current_sim_day=state.sim_day,
+        )
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+        if outcome == "expired":
+            raise HTTPException(
+                status_code=409,
+                detail="Recommendation has expired; wait for a fresh coordination round",
+            )
+        if outcome != "ok" or transfer is None:
+            current = transfer.status.value if transfer else "UNKNOWN"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot approve transfer in state {current}",
+            )
+        return DecisionResponse(
+            transfer_id=transfer.transfer_id,
+            status=transfer.status,
+            decided_by=transfer.decided_by,
+            decided_at=transfer.decided_at,
+            decision_note=transfer.decision_note,
+        )
+
+    @application.post(
+        "/api/v1/transfers/{transfer_id}/reject",
+        response_model=DecisionResponse,
+        tags=["approval"],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            404: {"description": "Unknown transfer"},
+            409: {"description": "Transfer is not PROPOSED"},
+            422: {"description": "Validation error"},
+            503: {"description": "ADMIN_API_KEY is not configured"},
+        },
+    )
+    def reject_transfer(
+        transfer_id: str,
+        decision: DecisionRequest,
+        _: None = Depends(require_admin),
+    ):
+        """Reject a PROPOSED transfer; it will never be delivered to any edge."""
+        outcome, transfer = state.record_decision(
+            transfer_id,
+            TransferStatus.REJECTED,
+            approver=decision.approver,
+            note=decision.note,
+            current_sim_day=state.sim_day,
+        )
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+        if outcome != "ok" or transfer is None:
+            current = transfer.status.value if transfer else "UNKNOWN"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot reject transfer in state {current}",
+            )
+        return DecisionResponse(
+            transfer_id=transfer.transfer_id,
+            status=transfer.status,
+            decided_by=transfer.decided_by,
+            decided_at=transfer.decided_at,
+            decision_note=transfer.decision_note,
+        )
 
     @application.post("/api/v1/transfers/{transfer_id}/received", tags=["edge"])
     def mark_received(transfer_id: str, _: None = Depends(require_transfer_receiver)):
-        if not state.mark_received(transfer_id):
+        outcome = state.mark_received_status(transfer_id)
+        if outcome == "not_found":
             raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
-        return {"transfer_id": transfer_id, "status": "RECEIVED"}
+        if outcome == "invalid_state":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Transfer '{transfer_id}' cannot be marked RECEIVED from its current state",
+            )
+        return {"transfer_id": transfer_id, "status": TransferStatus.RECEIVED.value}
 
     @application.get("/api/v1/rejected", tags=["dashboard"])
     def get_rejected(_: None = Depends(require_admin_read)):
@@ -499,6 +618,7 @@ def register_routes(application: FastAPI) -> None:
             alerts=state.current_alerts(),
             kpis=state.kpis(),
             transfer_log=state.recent_transfers(25),
+            pending_transfers=state.recent_transfers(100, status=TransferStatus.PROPOSED.value),
         )
 
     @application.post(
