@@ -1,0 +1,393 @@
+"""
+Pure-Python helpers for the Streamlit dashboard approval workflow (Phase 9).
+
+Kept free of Streamlit imports so validation, error classification, secret
+redaction, response verification, and table formatting are directly unit- and
+integration-testable with pytest.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional, Tuple
+
+import requests
+
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 30.0
+MAX_APPROVER_LENGTH = 120
+MAX_NOTE_LENGTH = 500
+ACTION_TARGET_STATUS: Dict[str, str] = {
+    "approve": "APPROVED",
+    "reject": "REJECTED",
+}
+_SAFE_TRANSFER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+@dataclass(frozen=True)
+class DecisionResult:
+    """Structured outcome of an approve/reject API call."""
+
+    ok: bool
+    transfer_id: str
+    status: Optional[str] = None
+    decided_by: Optional[str] = None
+    decided_at: Optional[str] = None
+    decision_note: Optional[str] = None
+    error_kind: Optional[str] = None
+    message: str = ""
+    status_code: Optional[int] = None
+    refresh_needed: bool = False
+
+
+def dashboard_timeout_seconds(default: float = DEFAULT_REQUEST_TIMEOUT_SECONDS) -> float:
+    """Read optional DASHBOARD_TIMEOUT_SECONDS env override (must be positive)."""
+    raw = os.getenv("DASHBOARD_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+def redact_secret(text: str, secret: str = "") -> str:
+    """Remove any accidental occurrence of an API key from displayed messages."""
+    cleaned = str(text or "")
+    token = (secret or "").strip()
+    if token and token in cleaned:
+        cleaned = cleaned.replace(token, "***")
+    return cleaned
+
+
+def _extract_error_detail(response: requests.Response, secret: str = "") -> str:
+    detail = ""
+    try:
+        body = response.json()
+        if isinstance(body, dict) and "detail" in body:
+            raw_detail = body["detail"]
+            detail = raw_detail if isinstance(raw_detail, str) else str(raw_detail)
+    except ValueError:
+        detail = response.reason or ""
+    return redact_secret(detail.strip(), secret)[:240]
+
+
+def validate_decision_inputs(
+    transfer_id: str,
+    action: str,
+    approver: str,
+    note: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Optional[str]]], Optional[str]]:
+    """Validate transfer_id, action, approver, and optional note before network I/O."""
+    tid = (transfer_id or "").strip()
+    if not _SAFE_TRANSFER_ID_RE.fullmatch(tid):
+        return None, "Invalid transfer ID format."
+
+    normalized_action = (action or "").strip().lower()
+    if normalized_action not in ACTION_TARGET_STATUS:
+        return None, f"Unsupported decision action '{action}'."
+
+    cleaned_approver = (approver or "").strip()
+    if not cleaned_approver:
+        return None, "Enter an Approver name in the sidebar before submitting a decision."
+    if len(cleaned_approver) > MAX_APPROVER_LENGTH:
+        return None, f"Approver name must be at most {MAX_APPROVER_LENGTH} characters."
+
+    cleaned_note: Optional[str] = None
+    if note is not None:
+        stripped = note.strip()
+        if len(stripped) > MAX_NOTE_LENGTH:
+            return None, f"Decision note must be at most {MAX_NOTE_LENGTH} characters."
+        cleaned_note = stripped or None
+
+    return {"approver": cleaned_approver, "note": cleaned_note}, None
+
+
+def is_proposal_expired(transfer: Dict[str, object], current_sim_day: int) -> bool:
+    """Return True when a PROPOSED transfer has passed its expires_after_day."""
+    status = str(transfer.get("status", "")).upper()
+    if status != "PROPOSED":
+        return False
+    expiry = transfer.get("expires_after_day")
+    if expiry is None:
+        return False
+    try:
+        return int(current_sim_day) > int(expiry)
+    except (TypeError, ValueError):
+        return False
+
+
+def classify_http_error(
+    status_code: int,
+    detail: str = "",
+    secret: str = "",
+) -> Tuple[str, str, bool]:
+    """Return ``(error_kind, user_message, refresh_needed)`` for an HTTP error."""
+    safe_detail = redact_secret(detail.strip(), secret)
+    suffix = f" ({safe_detail})" if safe_detail else ""
+
+    if status_code == 401:
+        return (
+            "auth",
+            f"Authentication failed (HTTP 401){suffix}. "
+            "Verify ADMIN_API_KEY in .env or enter the valid key in the sidebar.",
+            False,
+        )
+    if status_code == 404:
+        return (
+            "not_found",
+            f"Transfer not found (HTTP 404){suffix}. "
+            "The cloud state may have reset; refreshing view.",
+            True,
+        )
+    if status_code == 409:
+        return (
+            "conflict",
+            f"Decision rejected (HTTP 409){suffix}. "
+            "This transfer may already be decided or expired; refreshing view.",
+            True,
+        )
+    if status_code == 422:
+        return (
+            "validation",
+            f"Invalid decision request (HTTP 422){suffix}. Check approver name and note.",
+            False,
+        )
+    if status_code == 503:
+        return (
+            "unavailable",
+            f"Cloud service unavailable (HTTP 503){suffix}. "
+            "Ensure ADMIN_API_KEY is configured and the cloud database is reachable.",
+            False,
+        )
+    return (
+        "http_error",
+        f"Cloud returned HTTP {status_code}{suffix}.",
+        False,
+    )
+
+
+def classify_fetch_error(exc: Exception, url: str, secret: str = "") -> Tuple[str, str]:
+    """Return ``(error_kind, safe_user_message)`` for a snapshot GET failure."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        detail = _extract_error_detail(exc.response, secret)
+        kind, msg, _ = classify_http_error(code, detail, secret)
+        if code == 401:
+            return kind, (
+                f"Authentication failed (HTTP 401) connecting to {url}. "
+                "Set ADMIN_API_KEY in .env or enter it in the sidebar."
+            )
+        return kind, f"Error from cloud service at {url}: {msg}"
+    if isinstance(exc, requests.Timeout):
+        return (
+            "timeout",
+            f"Timed out waiting for the cloud service at {url}. "
+            "If hosted on a free tier, it may be waking up; wait a moment and retry.",
+        )
+    if isinstance(exc, requests.ConnectionError):
+        return (
+            "unreachable",
+            f"Cannot reach the cloud service at {url}. Confirm it is running and reachable.",
+        )
+    safe = redact_secret(str(exc), secret)[:240]
+    return "error", f"Failed to load data from {url}: {safe}"
+
+
+def submit_decision(
+    url: str,
+    transfer_id: str,
+    action: str,
+    key: str,
+    approver: str,
+    note: Optional[str] = None,
+    *,
+    timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    http_post: Optional[Callable[..., requests.Response]] = None,
+) -> DecisionResult:
+    """
+    Submit an admin approve/reject decision and strictly verify the response.
+
+    Never returns ``ok=True`` unless the cloud replies 2xx JSON containing both
+    the matching ``transfer_id`` and the expected target status (``APPROVED``
+    or ``REJECTED``). Never includes ``key`` in any returned message.
+    """
+    tid = (transfer_id or "").strip()
+    normalized_action = (action or "").strip().lower()
+
+    payload, validation_error = validate_decision_inputs(tid, normalized_action, approver, note)
+    if validation_error is not None or payload is None:
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind="validation",
+            message=validation_error or "Invalid decision input.",
+            refresh_needed=False,
+        )
+
+    expected_status = ACTION_TARGET_STATUS[normalized_action]
+    headers = {"Content-Type": "application/json"}
+    token = (key or "").strip()
+    if token:
+        headers["X-API-Key"] = token
+
+    post_fn = http_post if http_post is not None else requests.post
+    endpoint = f"{url.rstrip('/')}/api/v1/transfers/{tid}/{normalized_action}"
+
+    try:
+        response = post_fn(endpoint, json=payload, headers=headers, timeout=timeout)
+    except requests.Timeout:
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind="timeout",
+            message=(
+                f"Request timed out after {timeout:.0f}s while submitting {normalized_action} "
+                f"for {tid}. Refresh to check whether the cloud recorded the decision before retrying."
+            ),
+            refresh_needed=False,
+        )
+    except requests.ConnectionError:
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind="unreachable",
+            message=(
+                f"Cloud service is unreachable; could not {normalized_action} {tid}. "
+                "The recommendation remains pending until connectivity returns."
+            ),
+            refresh_needed=False,
+        )
+    except requests.RequestException as exc:
+        safe_exc = redact_secret(str(exc), token)[:200]
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind="network",
+            message=f"Network error while submitting {normalized_action} for {tid}: {safe_exc}",
+            refresh_needed=False,
+        )
+
+    code = int(response.status_code)
+    if not (200 <= code < 300):
+        detail = _extract_error_detail(response, token)
+        kind, msg, refresh_needed = classify_http_error(code, detail, token)
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind=kind,
+            message=msg,
+            status_code=code,
+            refresh_needed=refresh_needed,
+        )
+
+    # Guard against proxy/HTML 200 pages or mismatched payloads claiming false success.
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+
+    if not isinstance(body, dict):
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind="invalid_response",
+            message=(
+                f"Unexpected non-JSON response (HTTP {code}) for {tid}. "
+                "Refreshed status must be checked before assuming the decision succeeded."
+            ),
+            status_code=code,
+            refresh_needed=True,
+        )
+
+    resp_tid = str(body.get("transfer_id", ""))
+    resp_status = str(body.get("status", "")).upper()
+    if resp_tid != tid or resp_status != expected_status:
+        return DecisionResult(
+            ok=False,
+            transfer_id=tid,
+            error_kind="invalid_response",
+            message=(
+                f"Cloud response mismatch for {tid}: expected status {expected_status}, "
+                f"received '{resp_status or 'missing'}' for '{resp_tid or 'missing'}'."
+            ),
+            status_code=code,
+            refresh_needed=True,
+        )
+
+    decided_by = redact_secret(str(body.get("decided_by") or payload["approver"] or ""), token)
+    decided_at = body.get("decided_at")
+    decision_note = body.get("decision_note")
+    verb = "Approved" if expected_status == "APPROVED" else "Rejected"
+    return DecisionResult(
+        ok=True,
+        transfer_id=tid,
+        status=resp_status,
+        decided_by=decided_by or None,
+        decided_at=str(decided_at) if decided_at is not None else None,
+        decision_note=str(decision_note) if decision_note is not None else None,
+        message=f"{verb} transfer {tid} (decided by {decided_by}).",
+        status_code=code,
+        refresh_needed=True,
+    )
+
+
+def format_decided_at(raw: object) -> str:
+    """Format an ISO UTC timestamp cleanly for dashboard tables."""
+    if not raw:
+        return "-"
+    text = str(raw)
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return text
+
+
+def format_recommendation_rows(transfers: List[dict], currency: str) -> List[dict]:
+    """Build summary table rows for the latest coordination round."""
+    rows: List[dict] = []
+    for t in transfers:
+        expiry = t.get("expires_after_day")
+        rows.append(
+            {
+                "ID": t.get("transfer_id", "-"),
+                "From": t.get("from_store_name", t.get("from_store_id", "")),
+                "To": t.get("to_store_name", t.get("to_store_id", "")),
+                "Product": t.get("product_name", t.get("product_id", "")),
+                "Qty": t.get("quantity", 0),
+                "Status": t.get("status", "-"),
+                "Risk": f"{t.get('risk_before', '-')} -> {t.get('risk_after', '-')}",
+                f"Net benefit ({currency})": t.get("net_benefit", 0),
+                "Expires": f"D{expiry}" if expiry is not None else "-",
+            }
+        )
+    return rows
+
+
+def format_transfer_history_rows(transfers: List[dict]) -> List[dict]:
+    """Build audit-ready rows for the transfer history table."""
+    rows: List[dict] = []
+    for t in transfers:
+        expiry = t.get("expires_after_day")
+        rows.append(
+            {
+                "Day": t.get("sim_day", 0),
+                "ID": t.get("transfer_id", "-"),
+                "From": t.get("from_store_id", ""),
+                "To": t.get("to_store_id", ""),
+                "Product": t.get("product_name", t.get("product_id", "")),
+                "Qty": t.get("quantity", 0),
+                "Status": t.get("status", "-"),
+                "Expires": f"D{expiry}" if expiry is not None else "-",
+                "Decided by": t.get("decided_by") or "-",
+                "Decided at": format_decided_at(t.get("decided_at")),
+                "Note": t.get("decision_note") or "",
+            }
+        )
+    return rows
