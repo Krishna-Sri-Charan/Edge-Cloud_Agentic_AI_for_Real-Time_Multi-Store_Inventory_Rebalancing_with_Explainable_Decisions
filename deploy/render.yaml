@@ -36,4 +36,12 @@ services:
       - key: DATABASE_URL
         sync: false            # hosted PostgreSQL URL; leave unset for ephemeral in-memory mode
       - key: DB_AUTO_MIGRATE
-        value: "false"         # set "true" for automatic Alembic upgrade on single-instance startup
+        value: "false"         # keep false; run 'alembic upgrade head' manually (docs/deployment_runbook.md)
+      - key: DB_CONNECT_TIMEOUT
+        value: "10"
+      - key: LOG_LEVEL
+        value: "INFO"
+      - key: LOG_FORMAT
+        value: "json"
+      - key: STALE_STORE_SECONDS
+        value: "60"
