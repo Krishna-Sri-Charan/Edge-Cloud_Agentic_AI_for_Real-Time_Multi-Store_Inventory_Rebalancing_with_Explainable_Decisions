@@ -23,7 +23,62 @@ ACTION_TARGET_STATUS: Dict[str, str] = {
     "approve": "APPROVED",
     "reject": "REJECTED",
 }
+STATUS_COLOURS: Dict[str, str] = {
+    "SHORTAGE": "#ffd6d6",
+    "LOW": "#fff2cc",
+    "HEALTHY": "#e8f5e9",
+    "EXCESS": "#e3f0ff",
+}
+STATUS_TEXT_COLOUR = "#111827"
 _SAFE_TRANSFER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def status_cell_style(status: object) -> str:
+    """Return theme-safe inline CSS pairing light status tints with dark text."""
+    colour = STATUS_COLOURS.get(str(status), "")
+    if not colour:
+        return ""
+    return f"background-color: {colour}; color: {STATUS_TEXT_COLOUR}"
+
+
+def next_history_status_filter(
+    available_statuses: List[str],
+    current_selection: Optional[List[str]],
+    seen_statuses: Optional[List[str]],
+    *,
+    ensure_status: Optional[str] = None,
+) -> List[str]:
+    """
+    Compute the next ``history_status_filter`` selection cleanly.
+
+    * Initializes to all available statuses on first render.
+    * Removes statuses no longer present in ``available_statuses``.
+    * Auto-includes newly appearing statuses (not in ``seen_statuses``) so
+      transitions like ``EXPIRED`` -> ``EXPIRED + APPROVED/RECEIVED`` stay visible
+      without undoing intentional user deselections of already-seen statuses.
+    * Always ensures ``ensure_status`` (e.g. a just-submitted Approve/Reject
+      status) is selected when present in ``available_statuses``.
+    * Falls back to all available statuses if every prior selection vanished.
+    """
+    if current_selection is None:
+        return list(available_statuses)
+
+    available_set = set(available_statuses)
+    seen_set = set(seen_statuses or [])
+    existing = [str(s) for s in current_selection]
+    removed = [s for s in existing if s not in available_set]
+    next_selection = [s for s in existing if s in available_set]
+
+    for status in available_statuses:
+        if status not in seen_set and status not in next_selection:
+            next_selection.append(status)
+
+    if ensure_status and ensure_status in available_set and ensure_status not in next_selection:
+        next_selection.append(ensure_status)
+
+    if removed and not next_selection:
+        return list(available_statuses)
+    return next_selection
 
 
 @dataclass(frozen=True)

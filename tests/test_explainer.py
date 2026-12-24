@@ -51,3 +51,38 @@ def test_explainer_builds_consistent_sentences_and_headline(
         "Move 80 x Toned Milk 1L from Miyapur Suburban to Kondapur City Centre"
     )
     assert "supplier order" in explainer.unresolved_shortage(receiver)
+
+
+def test_risk_sentence_accurate_for_all_risk_transitions(
+    cfg: AppConfig, forecaster: DemandForecaster
+) -> None:
+    day = date(2025, 3, 5)
+    receiver = StoreAgent(cfg, "S1", forecaster).evaluate_product(
+        ProductState(product_id="P01", on_hand=3, recent_sales=[20.0] * 30), day
+    )
+    explainer = Explainer(horizon_days=7)
+
+    # Gate F Defect 3: unchanged risk tier must never claim "reduces ... from high to high".
+    same_high = explainer.risk_sentence(70, receiver, RiskLevel.HIGH, RiskLevel.HIGH, 5.8)
+    assert "reduces stockout risk" not in same_high
+    assert "stockout risk remains high." in same_high
+
+    same_med = explainer.risk_sentence(20, receiver, RiskLevel.MEDIUM, RiskLevel.MEDIUM, 4.0)
+    assert "reduces stockout risk" not in same_med
+    assert "stockout risk remains medium." in same_med
+
+    same_low = explainer.risk_sentence(10, receiver, RiskLevel.LOW, RiskLevel.LOW, 9.0)
+    assert "reduces stockout risk" not in same_low
+    assert "stockout risk remains low." in same_low
+
+    # Genuine reductions preserve the exact existing wording.
+    improved = explainer.risk_sentence(80, receiver, RiskLevel.HIGH, RiskLevel.LOW, 6.2)
+    assert "reduces stockout risk from high to low." in improved
+
+    partial = explainer.risk_sentence(80, receiver, RiskLevel.HIGH, RiskLevel.MEDIUM, 4.8)
+    assert "reduces stockout risk from high to medium." in partial
+
+    # Defensive wording for unexpected upward tier change.
+    worsened = explainer.risk_sentence(10, receiver, RiskLevel.LOW, RiskLevel.MEDIUM, 3.0)
+    assert "reduces stockout risk" not in worsened
+    assert "stockout risk changes from low to medium." in worsened

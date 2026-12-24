@@ -38,6 +38,8 @@ from dashboard.approval_client import (  # noqa: E402
     format_recommendation_rows,
     format_transfer_history_rows,
     is_proposal_expired,
+    next_history_status_filter,
+    status_cell_style,
     submit_decision,
     summarize_store_health,
 )
@@ -48,12 +50,6 @@ st.set_page_config(
     layout="wide",
 )
 
-STATUS_COLOURS = {
-    "SHORTAGE": "#ffd6d6",
-    "LOW": "#fff2cc",
-    "HEALTHY": "#e8f5e9",
-    "EXCESS": "#e3f0ff",
-}
 RISK_ICON = {"HIGH": "HIGH", "MEDIUM": "MED", "LOW": "LOW"}
 
 
@@ -122,6 +118,8 @@ def _handle_decision_click(
     )
     if result.ok:
         st.session_state["decision_feedback"] = ("success", result.message)
+        if result.status:
+            st.session_state["ensure_history_status"] = result.status
         st.session_state.pop(f"note_{transfer_id}", None)
         st.cache_data.clear()
         st.rerun()
@@ -308,8 +306,8 @@ def _render_dashboard_body() -> None:
     )
 
     def colour_status(row: pd.Series):
-        colour = STATUS_COLOURS.get(row["Status"], "")
-        return [f"background-color: {colour}"] * len(row)
+        style = status_cell_style(row["Status"])
+        return [style] * len(row)
 
     st.dataframe(
         table.style.apply(colour_status, axis=1).format(
@@ -465,16 +463,17 @@ def _render_dashboard_body() -> None:
                 "query GET /api/v1/transfers?limit=N for full history."
             )
             available_statuses = sorted({str(t.get("status", "-")) for t in log})
+            ensure_status = st.session_state.pop("ensure_history_status", None)
             if "history_status_filter" not in st.session_state:
                 st.session_state["history_status_filter"] = list(available_statuses)
             else:
-                existing = [str(s) for s in st.session_state["history_status_filter"]]
-                removed = [s for s in existing if s not in available_statuses]
-                valid_selection = [s for s in existing if s in available_statuses]
-                if removed and not valid_selection:
-                    st.session_state["history_status_filter"] = list(available_statuses)
-                elif removed:
-                    st.session_state["history_status_filter"] = valid_selection
+                st.session_state["history_status_filter"] = next_history_status_filter(
+                    available_statuses,
+                    list(st.session_state["history_status_filter"]),
+                    list(st.session_state.get("_history_seen_statuses", [])),
+                    ensure_status=ensure_status,
+                )
+            st.session_state["_history_seen_statuses"] = list(available_statuses)
             chosen_statuses = st.multiselect(
                 "Filter history by status",
                 available_statuses,
@@ -482,10 +481,24 @@ def _render_dashboard_body() -> None:
             )
             filtered_log = [t for t in log if str(t.get("status", "-")) in chosen_statuses]
             if filtered_log:
+                history_column_config = {
+                    "Day": st.column_config.NumberColumn("Day", width=52),
+                    "ID": st.column_config.TextColumn("ID", width=105),
+                    "From": st.column_config.TextColumn("From", width=58),
+                    "To": st.column_config.TextColumn("To", width=52),
+                    "Product": st.column_config.TextColumn("Product", width=160),
+                    "Qty": st.column_config.NumberColumn("Qty", width=55),
+                    "Status": st.column_config.TextColumn("Status", width=90),
+                    "Expires": st.column_config.TextColumn("Expires", width=68),
+                    "Decided by": st.column_config.TextColumn("Decided by", width=100),
+                    "Decided at": st.column_config.TextColumn("Decided at", width=170),
+                    "Note": st.column_config.TextColumn("Note", width=280),
+                }
                 st.dataframe(
                     pd.DataFrame(format_transfer_history_rows(filtered_log)),
                     width="stretch",
                     hide_index=True,
+                    column_config=history_column_config,
                 )
             else:
                 st.info("No transfers match the selected status filter.")

@@ -46,6 +46,7 @@ FEATURE_LABELS: Dict[str, str] = {
 }
 
 RISK_WORDS = {RiskLevel.HIGH: "high", RiskLevel.MEDIUM: "medium", RiskLevel.LOW: "low"}
+RISK_RANK = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2}
 
 
 class Explainer:
@@ -104,9 +105,21 @@ class Explainer:
         risk_after: RiskLevel,
         cover_after: float,
     ) -> str:
-        return (
+        prefix = (
             f"Moving {qty} units raises cover at {receiver.store_name} from "
-            f"{receiver.days_of_cover:.1f} to {cover_after:.1f} days and reduces stockout risk "
+            f"{receiver.days_of_cover:.1f} to {cover_after:.1f} days"
+        )
+        before_rank = RISK_RANK[risk_before]
+        after_rank = RISK_RANK[risk_after]
+        if after_rank < before_rank:
+            return (
+                f"{prefix} and reduces stockout risk "
+                f"from {RISK_WORDS[risk_before]} to {RISK_WORDS[risk_after]}."
+            )
+        if after_rank == before_rank:
+            return f"{prefix}; stockout risk remains {RISK_WORDS[risk_after]}."
+        return (
+            f"{prefix}; stockout risk changes "
             f"from {RISK_WORDS[risk_before]} to {RISK_WORDS[risk_after]}."
         )
 

@@ -17,13 +17,17 @@ from dashboard.approval_client import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     MAX_APPROVER_LENGTH,
     MAX_NOTE_LENGTH,
+    STATUS_COLOURS,
+    STATUS_TEXT_COLOUR,
     classify_fetch_error,
     dashboard_timeout_seconds,
     format_decided_at,
     format_recommendation_rows,
     format_transfer_history_rows,
     is_proposal_expired,
+    next_history_status_filter,
     redact_secret,
+    status_cell_style,
     submit_decision,
     validate_decision_inputs,
 )
@@ -773,3 +777,143 @@ def test_dashboard_apptest_expired_proposal_disables_approve_and_auth_error(
     at_down = AppTest.from_file(str(Path(ROOT_DIR) / "dashboard" / "app.py"), default_timeout=20)
     at_down.run()
     assert any("Cannot reach the cloud service" in e.value for e in at_down.error)
+
+
+def _wcag_contrast(fg_hex: str, bg_hex: str) -> float:
+    def _rel_lum(hex_colour: str) -> float:
+        raw = hex_colour.lstrip("#")
+        channels = []
+        for idx in (0, 2, 4):
+            val = int(raw[idx : idx + 2], 16) / 255.0
+            channels.append(val / 12.92 if val <= 0.03928 else ((val + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    l1, l2 = sorted((_rel_lum(fg_hex), _rel_lum(bg_hex)), reverse=True)
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def test_status_cell_style_contrast_and_history_filter_helper() -> None:
+    # Gate F Defect 1: paired light background + dark foreground stays readable in light & dark themes.
+    for status, bg in STATUS_COLOURS.items():
+        css = status_cell_style(status)
+        assert f"background-color: {bg}" in css
+        assert f"color: {STATUS_TEXT_COLOUR}" in css
+        assert _wcag_contrast(STATUS_TEXT_COLOUR, bg) >= 7.0
+    assert status_cell_style("UNKNOWN_STATUS") == ""
+
+    # Gate F Defect 2: history filter auto-includes new statuses & forced decision status without
+    # overriding intentional deselections of previously seen statuses.
+    assert next_history_status_filter(["EXPIRED"], None, None) == ["EXPIRED"]
+    assert next_history_status_filter(
+        ["APPROVED", "EXPIRED"], ["EXPIRED"], ["EXPIRED"]
+    ) == ["EXPIRED", "APPROVED"]
+    assert next_history_status_filter(
+        ["APPROVED", "EXPIRED"], ["APPROVED"], ["APPROVED", "EXPIRED"]
+    ) == ["APPROVED"]
+    assert next_history_status_filter(
+        ["EXPIRED", "REJECTED"], ["EXPIRED"], ["EXPIRED", "REJECTED"], ensure_status="REJECTED"
+    ) == ["EXPIRED", "REJECTED"]
+    assert next_history_status_filter(["APPROVED"], ["PROPOSED"], ["PROPOSED"]) == ["APPROVED"]
+
+
+def test_dashboard_apptest_history_filter_shows_new_decision_and_full_audit_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    long_note = (
+        "Verified local synthetic stock count; approving after checking supplier lead time."
+    )
+    state: Dict[str, object] = {
+        "pending": [
+            _sample_transfer("TX-APP-1", status="PROPOSED"),
+            _sample_transfer("TX-REJ-2", status="PROPOSED"),
+        ],
+        "log": [
+            _sample_transfer("TX-EXP-0", sim_day=1, status="EXPIRED", expires_after_day=1),
+        ],
+    }
+
+    def _get(url, headers=None, timeout=None):
+        if "/api/v1/health/detailed" in str(url):
+            return _FakeHttpResponse(
+                200,
+                {
+                    "status": "ok",
+                    "stale_threshold_seconds": 60,
+                    "database_ok": True,
+                    "pending_approvals_count": len(state["pending"]),
+                    "stores": [
+                        {"store_id": "S1", "status": "OK", "last_seen_seconds_ago": 2.0},
+                        {"store_id": "S2", "status": "OK", "last_seen_seconds_ago": 2.0},
+                        {"store_id": "S3", "status": "OK", "last_seen_seconds_ago": 2.0},
+                    ],
+                },
+            )
+        return _FakeHttpResponse(
+            200,
+            _sample_snapshot(
+                pending=list(state["pending"]),
+                log=list(state["log"]),
+            ),
+        )
+
+    def _post(url, json=None, headers=None, timeout=None):
+        is_approve = str(url).endswith("/approve")
+        tid = "TX-APP-1" if is_approve else "TX-REJ-2"
+        new_status = "APPROVED" if is_approve else "REJECTED"
+        state["pending"] = [t for t in state["pending"] if t["transfer_id"] != tid]
+        state["log"].insert(
+            0,
+            _sample_transfer(
+                tid,
+                status=new_status,
+                decided_by=json["approver"],
+                decided_at="2025-07-01T12:00:00+00:00",
+                decision_note=json["note"],
+            ),
+        )
+        return _FakeHttpResponse(
+            200,
+            {
+                "transfer_id": tid,
+                "status": new_status,
+                "decided_by": json["approver"],
+                "decided_at": "2025-07-01T12:00:00+00:00",
+                "decision_note": json["note"],
+            },
+        )
+
+    monkeypatch.setenv("ADMIN_API_KEY", ADMIN_KEY)
+    monkeypatch.setenv("CLOUD_URL", "http://mock-cloud")
+    monkeypatch.setattr(requests, "get", _get)
+    monkeypatch.setattr(requests, "post", _post)
+
+    import streamlit as st
+    st.cache_data.clear()
+
+    at = AppTest.from_file(str(Path(ROOT_DIR) / "dashboard" / "app.py"), default_timeout=20)
+    at.run()
+    assert not at.exception
+    # Initially only EXPIRED is in transfer_log (reproduces exact Gate F Defect 2 start state).
+    assert list(at.session_state["history_status_filter"]) == ["EXPIRED"]
+
+    # Approve TX-APP-1 with a long audit note -> APPROVED must become visible without hiding EXPIRED.
+    next(ti for ti in at.text_input if ti.key == "note_TX-APP-1").set_value(long_note)
+    next(b for b in at.button if b.key == "approve_TX-APP-1").click().run()
+    assert not at.exception
+    assert set(at.session_state["history_status_filter"]) == {"EXPIRED", "APPROVED"}
+    hist_df = at.dataframe[-1].value
+    assert list(hist_df["ID"]) == ["TX-APP-1", "TX-EXP-0"]
+    assert hist_df.loc[hist_df["ID"] == "TX-APP-1", "Decided at"].iloc[0] == "2025-07-01 12:00 UTC"
+    assert hist_df.loc[hist_df["ID"] == "TX-APP-1", "Note"].iloc[0] == long_note
+
+    # Reject TX-REJ-2 -> REJECTED must also become discoverable immediately.
+    next(ti for ti in at.text_input if ti.key == "note_TX-REJ-2").set_value("Supplier en route")
+    next(b for b in at.button if b.key == "reject_TX-REJ-2").click().run()
+    assert not at.exception
+    assert set(at.session_state["history_status_filter"]) == {"EXPIRED", "APPROVED", "REJECTED"}
+    hist_df2 = at.dataframe[-1].value
+    assert list(hist_df2["ID"]) == ["TX-REJ-2", "TX-APP-1", "TX-EXP-0"]
+    assert hist_df2.loc[hist_df2["ID"] == "TX-REJ-2", "Status"].iloc[0] == "REJECTED"
+    assert hist_df2.loc[hist_df2["ID"] == "TX-REJ-2", "Note"].iloc[0] == "Supplier en route"
