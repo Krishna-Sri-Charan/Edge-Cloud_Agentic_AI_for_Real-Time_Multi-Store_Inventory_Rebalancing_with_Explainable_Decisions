@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import IntegrityError
 
@@ -45,6 +46,22 @@ def _alembic_config(db_url: str) -> Config:
     cfg.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
     cfg.attributes["database_url"] = db_url
     return cfg
+
+
+def _all_revision_ids(cfg: Config) -> list[str]:
+    return [rev.revision for rev in ScriptDirectory.from_config(cfg).walk_revisions()]
+
+
+def _pg_version_num_length(conn) -> int:
+    length = conn.execute(
+        text(
+            "SELECT character_maximum_length FROM information_schema.columns "
+            "WHERE table_schema = current_schema() "
+            "AND table_name = 'alembic_version' "
+            "AND column_name = 'version_num'"
+        )
+    ).scalar_one()
+    return int(length)
 
 
 def _insert_transfer_sql(
@@ -140,6 +157,29 @@ def test_sqlalchemy_metadata_declares_all_transfer_checks() -> None:
         c.name for c in transfers.constraints if getattr(c, "name", None) in EXPECTED_TRANSFER_CHECKS
     }
     assert declared == EXPECTED_TRANSFER_CHECKS
+
+
+def test_ensure_alembic_version_width_noop_on_sqlite(tmp_path: Path) -> None:
+    import ast
+
+    # Extract only the helper definition via AST to avoid running env.py's module-level context block.
+    src = (ROOT_DIR / "alembic" / "env.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="alembic/env.py")
+    fn_node = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_ensure_alembic_version_width"
+    )
+    mod = ast.Module(body=[fn_node], type_ignores=[])
+    ns: dict[str, object] = {"ALEMBIC_VERSION_NUM_LENGTH": 64, "inspect": inspect, "text": text}
+    exec(compile(mod, "alembic/env.py", "exec"), ns)
+    ensure_fn = ns["_ensure_alembic_version_width"]
+
+    engine = create_db_engine(_sqlite_url(tmp_path / "noop_version.db"))
+    try:
+        with engine.begin() as conn:
+            ensure_fn(conn)  # type: ignore[operator]
+            assert not inspect(conn).has_table("alembic_version")
+    finally:
+        engine.dispose()
 
 
 def test_sqlite_f06_0003_downgrade_guard(tmp_path: Path) -> None:
@@ -367,19 +407,34 @@ def test_postgres_migration_0007_constraints_and_roundtrip() -> None:
             assert orphan_count == 0
 
     try:
-        command.upgrade(cfg, "0006_delivery_offers")
+        # Reproduce an existing PostgreSQL database at revision 0002 with VARCHAR(32) alembic_version.
+        command.upgrade(cfg, "0002_transfer_approval")
         engine = create_db_engine(url)
         try:
             with engine.begin() as conn:
-                conn.execute(text("DELETE FROM transfers WHERE transfer_id LIKE 'V-%' OR transfer_id LIKE 'BAD-%'"))
+                conn.execute(
+                    text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(32)")
+                )
+                assert _pg_version_num_length(conn) == 32
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0002_transfer_approval"
         finally:
             engine.dispose()
 
+        # Upgrade from pre-existing VARCHAR(32) 0002 -> head must auto-widen and pass 0003..0007.
         command.upgrade(cfg, "head")
+        all_revs = _all_revision_ids(cfg)
+        max_rev_len = max(len(r) for r in all_revs)
         engine = create_db_engine(url)
         try:
+            with engine.connect() as conn:
+                widened_len = _pg_version_num_length(conn)
+                assert widened_len >= 64
+                assert widened_len >= max_rev_len
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0007_transfer_check_constraints"
             check_names = {c.get("name") for c in inspect(engine).get_check_constraints("transfers")}
             assert EXPECTED_TRANSFER_CHECKS.issubset(check_names)
+            with engine.begin() as conn:
+                conn.execute(text("DELETE FROM transfers WHERE transfer_id LIKE 'V-%' OR transfer_id LIKE 'BAD-%'"))
             _assert_all_checks_enforced(engine)
             with engine.begin() as conn:
                 conn.execute(
@@ -449,11 +504,17 @@ def test_postgres_f06_0003_downgrade_guard() -> None:
     url = os.environ["TEST_POSTGRES_URL"].strip()
     cfg = _alembic_config(url)
     try:
-        # Case A: Clean database at 0003 (no CANCELLED rows, all 4 accounting fields NULL) -> downgrade succeeds.
+        # Case A: Clean fresh database upgraded to 0003 (no CANCELLED rows, all 4 accounting fields NULL).
         command.upgrade(cfg, "0003_transfer_dispatch_accounting")
+        all_revs = _all_revision_ids(cfg)
+        max_rev_len = max(len(r) for r in all_revs)
         engine = create_db_engine(url)
         try:
             with engine.begin() as conn:
+                version_len = _pg_version_num_length(conn)
+                assert version_len >= 64
+                assert version_len >= max_rev_len
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0003_transfer_dispatch_accounting"
                 conn.execute(text("DELETE FROM transfers WHERE transfer_id LIKE 'PG-F06-%'"))
                 _insert_transfer_sql(conn, "PG-F06-CLEAN-1", status="APPROVED")
                 _insert_transfer_sql(conn, "PG-F06-CLEAN-2", status="DISPATCHED")
