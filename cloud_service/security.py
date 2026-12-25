@@ -188,6 +188,28 @@ async def require_store_or_admin_for_forecast(
         raise HTTPException(status_code=401, detail="Invalid credential for this store")
 
 
+def verify_transfer_donor(
+    transfer_id: str,
+    lookup_transfer: Callable[[str], Optional[TransferRecommendation]],
+    x_api_key: Optional[str],
+) -> None:
+    """Authorize transfer dispatch confirmation for the donor store (from_store_id) only."""
+    env = environment()
+    keys = store_api_keys()
+    if not keys and env != "production":
+        return
+
+    matched = match_store_id(x_api_key, keys)
+    if matched is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+
+    transfer = lookup_transfer(transfer_id)
+    if transfer is None:
+        raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+    if transfer.from_store_id != matched:
+        raise HTTPException(status_code=401, detail="Invalid credential for this store")
+
+
 def verify_transfer_receiver(
     transfer_id: str,
     lookup_transfer: Callable[[str], Optional[TransferRecommendation]],
@@ -314,6 +336,9 @@ class RequestBodySizeLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+_STORE_TRANSFER_PATH_RE = re.compile(r"^/api/v1/transfers/[^/]+/(?:dispatched|received|ack)$")
+
+
 class PreValidationStoreAuthMiddleware:
     """Reject unauthenticated POSTs to store/forecast JSON routes before FastAPI parses JSON.
 
@@ -339,7 +364,10 @@ class PreValidationStoreAuthMiddleware:
             return
 
         path = scope.get("path", "")
-        if path not in self.store_only_paths and path not in self.store_or_admin_paths:
+        is_store_only = path in self.store_only_paths or bool(
+            _STORE_TRANSFER_PATH_RE.fullmatch(path)
+        )
+        if not is_store_only and path not in self.store_or_admin_paths:
             await self.app(scope, receive, send)
             return
 
@@ -353,7 +381,7 @@ class PreValidationStoreAuthMiddleware:
                 presented = v.decode("latin-1")
                 break
 
-        if path in self.store_only_paths:
+        if is_store_only:
             if not keys and env != "production":
                 await self.app(scope, receive, send)
                 return

@@ -28,6 +28,7 @@ import os
 import random
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -45,8 +46,11 @@ from common.config import (
     store_api_key,
 )
 from common.logging_config import REQUEST_ID_HEADER, configure_logging, normalize_request_id
-from common.schemas import ProductMetrics, StockStatus, StoreStateUpdate
+from common.schemas import ProductMetrics, StockStatus, StoreStateUpdate, utc_now
 from edge_service.ledger_store import (
+    DEFAULT_OUTBOX_BACKOFF_BASE_SECONDS,
+    DEFAULT_OUTBOX_BACKOFF_MAX_SECONDS,
+    DEFAULT_OUTBOX_MAX_ATTEMPTS,
     AppliedTransferRecord,
     EdgeCounters,
     EdgeLedgerStore,
@@ -60,7 +64,104 @@ from ml_models.forecaster import DemandForecaster
 
 STATUS_MARK = {"SHORTAGE": "!!", "LOW": "! ", "HEALTHY": "  ", "EXCESS": "++"}
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
-UNAUTHORIZED_TRANSFER_STATUSES = frozenset({"PROPOSED", "REJECTED", "EXPIRED"})
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_iso_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_dispatch_ack(body: object, transfer_id: str, shipped_qty: int) -> bool:
+    if not isinstance(body, dict):
+        return False
+    expected_status = "DISPATCHED" if shipped_qty > 0 else "CANCELLED"
+    return (
+        body.get("transfer_id") == transfer_id
+        and str(body.get("status", "")).upper() == expected_status
+        and _is_strict_int(body.get("shipped_qty"))
+        and int(body["shipped_qty"]) == shipped_qty
+        and _is_valid_iso_timestamp(body.get("dispatched_at"))
+    )
+
+
+def _valid_delivery_ack(
+    body: object,
+    transfer_id: str,
+    store_id: str,
+    stage: str,
+    delivery_id: str,
+) -> bool:
+    if not isinstance(body, dict):
+        return False
+    return (
+        body.get("transfer_id") == transfer_id
+        and body.get("store_id") == store_id
+        and str(body.get("stage", "")).upper() == stage.upper()
+        and body.get("delivery_id") == delivery_id
+        and _is_valid_iso_timestamp(body.get("acknowledged_at"))
+    )
+
+
+def _delivery_ack_map(response: dict) -> Dict[Tuple[str, str], str]:
+    raw_items = response.get("pending_deliveries")
+    if not isinstance(raw_items, list):
+        return {}
+    mapping: Dict[Tuple[str, str], str] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("transfer_id") or "").strip()
+        stage = str(item.get("stage") or "").strip().upper()
+        did = str(item.get("delivery_id") or "").strip()
+        if tid and stage in ("DONOR_OUT", "RECEIVER_IN") and did:
+            mapping[(tid, stage)] = did
+    return mapping
+
+
+def _valid_receipt_ack(body: object, transfer_id: str, expected_qty: Optional[int]) -> bool:
+    if not isinstance(body, dict):
+        return False
+    if str(body.get("status", "")).upper() != "RECEIVED":
+        return False
+    if expected_qty is None:
+        # Legacy empty-payload RECEIPT_CONFIRM compatibility only.
+        if "transfer_id" in body and body.get("transfer_id") != transfer_id:
+            return False
+        if body.get("received_at") is not None and not _is_valid_iso_timestamp(body.get("received_at")):
+            return False
+        return True
+    shipped_qty = body.get("shipped_qty")
+    received_qty = body.get("received_qty")
+    discrepancy_flag = body.get("reconciliation_discrepancy")
+    discrepancy_qty = body.get("discrepancy_qty")
+    if (
+        body.get("transfer_id") != transfer_id
+        or not _is_strict_int(received_qty)
+        or int(received_qty) != expected_qty
+        or not _is_valid_iso_timestamp(body.get("received_at"))
+        or not _is_strict_int(shipped_qty)
+        or int(shipped_qty) <= 0
+        or not isinstance(discrepancy_flag, bool)
+        or not _is_strict_int(discrepancy_qty)
+    ):
+        return False
+    expected_diff = expected_qty - int(shipped_qty)
+    return (
+        int(discrepancy_qty) == expected_diff
+        and discrepancy_flag == (expected_diff != 0)
+    )
 logger = logging.getLogger("edge_service.main")
 
 
@@ -95,6 +196,10 @@ class EdgeNode:
         http_session: Optional[requests.Session] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
         rng: Optional[random.Random] = None,
+        clock_fn: Optional[Callable[[], datetime]] = None,
+        outbox_max_attempts: int = DEFAULT_OUTBOX_MAX_ATTEMPTS,
+        outbox_backoff_base_seconds: float = DEFAULT_OUTBOX_BACKOFF_BASE_SECONDS,
+        outbox_backoff_max_seconds: float = DEFAULT_OUTBOX_BACKOFF_MAX_SECONDS,
     ):
         load_dotenv_if_present()
         self.cfg = load_config(config_path)
@@ -110,6 +215,11 @@ class EdgeNode:
 
         self._sleep_fn = sleep_fn if sleep_fn is not None else time.sleep
         self._rng = rng if rng is not None else random.Random()
+        self._clock_fn = clock_fn if clock_fn is not None else utc_now
+        self.outbox_max_attempts = max(1, int(outbox_max_attempts))
+        base_delay = max(0.0, float(outbox_backoff_base_seconds))
+        self.outbox_backoff_base_seconds = base_delay
+        self.outbox_backoff_max_seconds = max(base_delay, float(outbox_backoff_max_seconds))
 
         # Sales source (Q11 seam): defaults to SimulatedSource matching DemandModel.
         if sales_source is not None:
@@ -423,14 +533,72 @@ class EdgeNode:
             return True
         return False
 
+    def _ack_delivery(self, transfer_id: str, stage: str, delivery_id: str) -> bool:
+        """Acknowledge a cloud delivery after durable local application (idempotent)."""
+        response, status, error = self._request_with_retry(
+            "POST",
+            f"/api/v1/transfers/{transfer_id}/ack",
+            json_body={
+                "store_id": self.store_id,
+                "stage": stage,
+                "delivery_id": delivery_id,
+            },
+            headers={"Content-Type": "application/json"},
+        )
+        if response is not None and 200 <= response.status_code < 300:
+            try:
+                ack = response.json()
+            except ValueError:
+                ack = None
+            if _valid_delivery_ack(ack, transfer_id, self.store_id, stage, delivery_id):
+                return True
+            logger.warning(
+                "[%s] invalid delivery ack for %s (%s; will retry on next poll)",
+                self.store_id,
+                transfer_id,
+                stage,
+                extra={
+                    "event": "delivery_ack_invalid",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "transfer_id": transfer_id,
+                        "stage": stage,
+                        "delivery_id": delivery_id,
+                        "request_id": self.last_request_id,
+                    },
+                },
+            )
+            return False
+        logger.warning(
+            "[%s] delivery ack failed for %s (%s: %s; will retry on next poll)",
+            self.store_id,
+            transfer_id,
+            stage,
+            error,
+            extra={
+                "event": "delivery_ack_deferred",
+                "fields": {
+                    "store_id": self.store_id,
+                    "transfer_id": transfer_id,
+                    "stage": stage,
+                    "delivery_id": delivery_id,
+                    "status": status,
+                    "request_id": self.last_request_id,
+                },
+            },
+        )
+        return False
+
     def apply_transfers(self, response: dict) -> None:
-        """Apply outgoing/incoming transfers exactly once (replay-safe & atomic)."""
+        """Apply outgoing/incoming transfers exactly once, then acknowledge cloud delivery."""
         lead = self.cfg.policy.transfer_lead_time_days
+        delivery_map = _delivery_ack_map(response)
 
         for transfer in response.get("transfers_out", []):
             tid = str(transfer["transfer_id"])
-            status = str(transfer.get("status", "")).upper()
-            if status in UNAUTHORIZED_TRANSFER_STATUSES:
+            status = str(transfer.get("status") or "").upper()
+            donor_delivery_id = delivery_map.get((tid, "DONOR_OUT"))
+            if status != "APPROVED":
                 logger.warning(
                     "[%s] SKIP unapproved outgoing transfer %s (status=%s)",
                     self.store_id,
@@ -446,26 +614,89 @@ class EdgeNode:
                     tid,
                     extra={"event": "transfer_duplicate", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "OUT"}},
                 )
+                if donor_delivery_id:
+                    self._ack_delivery(tid, "DONOR_OUT", donor_delivery_id)
                 continue
             pid = transfer["product_id"]
-            qty = int(transfer["quantity"])
-            shipped = self.inventory.dispatch(pid, qty)
-            self.transfers_out += 1
-            self.units_out += shipped
-            if self.ledger is not None:
-                self.ledger.record_transfer_and_state(
-                    AppliedTransferRecord(
-                        transfer_id=tid,
-                        direction="OUT",
-                        product_id=pid,
-                        recommended_qty=qty,
-                        actual_qty=shipped,
-                        applied_day=self.inventory.sim_day,
-                    ),
-                    self.inventory.export_snapshot(),
-                    self._counters(),
+            raw_qty = transfer.get("quantity")
+            if not _is_strict_int(raw_qty) or int(raw_qty) <= 0:
+                logger.warning(
+                    "[%s] SKIP outgoing transfer %s with invalid recommended quantity %r",
+                    self.store_id,
+                    tid,
+                    raw_qty,
+                    extra={
+                        "event": "transfer_skipped",
+                        "fields": {
+                            "store_id": self.store_id,
+                            "transfer_id": tid,
+                            "direction": "OUT",
+                            "status": status,
+                        },
+                    },
                 )
+                continue
+            qty = int(raw_qty)
+            prev_on_hand = self.inventory.products[pid].on_hand
+            prev_transfers_out = self.transfers_out
+            prev_units_out = self.units_out
+            shipped = self.inventory.dispatch(pid, qty)
+            if shipped > 0:
+                self.transfers_out += 1
+                self.units_out += shipped
+            dispatch_outbox = OutboxItem(
+                dedupe_key=f"dispatch:{tid}",
+                kind="DISPATCH_CONFIRM",
+                payload={"transfer_id": tid, "shipped_qty": int(shipped)},
+                sim_day=self.inventory.sim_day,
+            )
+            if self.ledger is not None:
+                try:
+                    applied = self.ledger.record_transfer_and_state(
+                        AppliedTransferRecord(
+                            transfer_id=tid,
+                            direction="OUT",
+                            product_id=pid,
+                            recommended_qty=qty,
+                            actual_qty=shipped,
+                            applied_day=self.inventory.sim_day,
+                        ),
+                        self.inventory.export_snapshot(),
+                        self._counters(),
+                        enqueue_outbox=(dispatch_outbox,),
+                    )
+                except Exception:
+                    self.inventory.products[pid].on_hand = prev_on_hand
+                    self.transfers_out = prev_transfers_out
+                    self.units_out = prev_units_out
+                    raise
+                if not applied:
+                    self.inventory.products[pid].on_hand = prev_on_hand
+                    self.transfers_out = prev_transfers_out
+                    self.units_out = prev_units_out
+                    self._applied_transfer_ids.add(tid)
+                    if donor_delivery_id:
+                        self._ack_delivery(tid, "DONOR_OUT", donor_delivery_id)
+                    continue
+            else:
+                self._applied_transfer_ids.add(tid)
+                if donor_delivery_id:
+                    self._ack_delivery(tid, "DONOR_OUT", donor_delivery_id)
+                self._confirm_dispatch(tid, shipped)
+                note = "" if shipped == qty else f" (only {shipped} available)"
+                logger.info(
+                    "[%s] SHIP  %3d x %s -> %s%s",
+                    self.store_id,
+                    shipped,
+                    pid,
+                    transfer["to_store_id"],
+                    note,
+                    extra={"event": "transfer_dispatched", "fields": {"store_id": self.store_id, "transfer_id": tid, "product_id": pid, "qty": shipped}},
+                )
+                continue
             self._applied_transfer_ids.add(tid)
+            if donor_delivery_id:
+                self._ack_delivery(tid, "DONOR_OUT", donor_delivery_id)
             note = "" if shipped == qty else f" (only {shipped} available)"
             logger.info(
                 "[%s] SHIP  %3d x %s -> %s%s",
@@ -480,13 +711,28 @@ class EdgeNode:
         for transfer in response.get("transfers_in", []):
             tid = str(transfer["transfer_id"])
             status = str(transfer.get("status", "")).upper()
-            if status in UNAUTHORIZED_TRANSFER_STATUSES:
+            raw_shipped = transfer.get("shipped_qty")
+            recv_delivery_id = delivery_map.get((tid, "RECEIVER_IN"))
+            if (
+                status != "DISPATCHED"
+                or not _is_strict_int(raw_shipped)
+                or int(raw_shipped) <= 0
+            ):
                 logger.warning(
-                    "[%s] SKIP unapproved incoming transfer %s (status=%s)",
+                    "[%s] SKIP unconfirmed or non-positive incoming transfer %s (status=%s, shipped_qty=%r)",
                     self.store_id,
                     tid,
                     status,
-                    extra={"event": "transfer_skipped", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "IN", "status": status}},
+                    raw_shipped,
+                    extra={
+                        "event": "transfer_skipped",
+                        "fields": {
+                            "store_id": self.store_id,
+                            "transfer_id": tid,
+                            "direction": "IN",
+                            "status": status,
+                        },
+                    },
                 )
                 continue
             if self._has_applied_transfer(tid):
@@ -496,26 +742,48 @@ class EdgeNode:
                     tid,
                     extra={"event": "transfer_duplicate", "fields": {"store_id": self.store_id, "transfer_id": tid, "direction": "IN"}},
                 )
+                if recv_delivery_id:
+                    self._ack_delivery(tid, "RECEIVER_IN", recv_delivery_id)
                 continue
             pid = transfer["product_id"]
-            qty = int(transfer["quantity"])
+            rec_qty = int(transfer["quantity"])
+            qty = int(raw_shipped)
+            prev_shipments = list(self.inventory.shipments)
+            prev_transfers_in = self.transfers_in
+            prev_units_in = self.units_in
             self.inventory.schedule(pid, qty, lead, "transfer", tid)
             self.transfers_in += 1
             self.units_in += qty
             if self.ledger is not None:
-                self.ledger.record_transfer_and_state(
-                    AppliedTransferRecord(
-                        transfer_id=tid,
-                        direction="IN",
-                        product_id=pid,
-                        recommended_qty=qty,
-                        actual_qty=qty,
-                        applied_day=self.inventory.sim_day,
-                    ),
-                    self.inventory.export_snapshot(),
-                    self._counters(),
-                )
+                try:
+                    applied = self.ledger.record_transfer_and_state(
+                        AppliedTransferRecord(
+                            transfer_id=tid,
+                            direction="IN",
+                            product_id=pid,
+                            recommended_qty=rec_qty,
+                            actual_qty=qty,
+                            applied_day=self.inventory.sim_day,
+                        ),
+                        self.inventory.export_snapshot(),
+                        self._counters(),
+                    )
+                except Exception:
+                    self.inventory.shipments = prev_shipments
+                    self.transfers_in = prev_transfers_in
+                    self.units_in = prev_units_in
+                    raise
+                if not applied:
+                    self.inventory.shipments = prev_shipments
+                    self.transfers_in = prev_transfers_in
+                    self.units_in = prev_units_in
+                    self._applied_transfer_ids.add(tid)
+                    if recv_delivery_id:
+                        self._ack_delivery(tid, "RECEIVER_IN", recv_delivery_id)
+                    continue
             self._applied_transfer_ids.add(tid)
+            if recv_delivery_id:
+                self._ack_delivery(tid, "RECEIVER_IN", recv_delivery_id)
             logger.info(
                 "[%s] EXPECT%3d x %s <- %s (arrives in %d day(s))",
                 self.store_id,
@@ -528,42 +796,289 @@ class EdgeNode:
             for line in transfer.get("explanation", [])[:2]:
                 logger.info("[%s]        why: %s", self.store_id, line)
 
-    def flush_outbox(self, limit: int = 20) -> int:
-        """Drain queued receipt confirmations and offline sales events idempotently."""
+    def _compute_outbox_retry_delay(self, attempt_number: int) -> float:
+        """Deterministic capped exponential backoff for durable outbox retries."""
+        exponent = max(0, int(attempt_number) - 1)
+        return min(
+            self.outbox_backoff_max_seconds,
+            self.outbox_backoff_base_seconds * (2 ** exponent),
+        )
+
+    @staticmethod
+    def _classify_outbox_http_failure(
+        kind: str,
+        status: Optional[int],
+        *,
+        has_qty: bool = False,
+    ) -> Tuple[str, bool, bool]:
+        """Return ``(failure_class, permanent, stop_flushing_this_tick)``."""
+        if status is None:
+            return "transient_network", False, True
+        if status in RETRYABLE_HTTP_STATUSES:
+            return "retryable_http", False, True
+        if status in {401, 403}:
+            return "auth_failure", False, True
+        if status == 409:
+            return "http_conflict_retryable", False, False
+        if status == 404:
+            if kind == "DISPATCH_CONFIRM" or (kind == "RECEIPT_CONFIRM" and has_qty):
+                return "not_found_qty_bearing", False, False
+            return "permanent_http", True, False
+        if 400 <= status < 500:
+            return "permanent_http", True, False
+        return "unexpected_http", False, True
+
+    def _record_outbox_failure(
+        self,
+        item: OutboxRow,
+        error: str,
+        *,
+        failure_class: str,
+        permanent: bool = False,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        assert self.ledger is not None
+        effective_now = now if now is not None else self._clock_fn()
+        next_attempt_number = item.attempts + 1
+        should_quarantine = permanent or next_attempt_number >= self.outbox_max_attempts
+        next_attempt_at = (
+            None
+            if should_quarantine
+            else effective_now + timedelta(seconds=self._compute_outbox_retry_delay(next_attempt_number))
+        )
+        quarantined = self.ledger.mark_outbox_failed(
+            item.event_id,
+            error,
+            failure_class=failure_class,
+            next_attempt_at=next_attempt_at,
+            quarantine=should_quarantine,
+            now=effective_now,
+        )
+        if quarantined:
+            logger.error(
+                "[%s] quarantined outbox event %d (%s, class=%s, attempts=%d)",
+                self.store_id,
+                item.event_id,
+                item.kind,
+                failure_class,
+                next_attempt_number,
+                extra={
+                    "event": "outbox_event_quarantined",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "event_id": item.event_id,
+                        "kind": item.kind,
+                        "failure_class": failure_class,
+                        "attempts": next_attempt_number,
+                    },
+                },
+            )
+        return quarantined
+
+    def flush_outbox(self, limit: int = 20, *, now: Optional[datetime] = None) -> int:
+        """Drain eligible queued confirmations and offline sales events idempotently."""
         if self.ledger is None:
             return 0
-        items = self.ledger.pending_outbox(limit=limit)
+        effective_now = now if now is not None else self._clock_fn()
+        items = self.ledger.pending_outbox(limit=limit, now=effective_now)
         sent = 0
         for item in items:
-            ok, stop = self._send_outbox_item(item)
+            ok, stop = self._send_outbox_item(item, now=effective_now)
             if ok:
                 sent += 1
             if stop:
                 break
         return sent
 
-    def _send_outbox_item(self, item: OutboxRow) -> Tuple[bool, bool]:
+    def _send_outbox_item(
+        self,
+        item: OutboxRow,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Tuple[bool, bool]:
         """Return ``(sent_or_dropped, stop_flushing_this_tick)``."""
         assert self.ledger is not None
+        effective_now = now if now is not None else self._clock_fn()
+        if item.kind == "DISPATCH_CONFIRM":
+            raw_tid = item.payload.get("transfer_id") if isinstance(item.payload, dict) else None
+            tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+            raw_qty = item.payload.get("shipped_qty") if isinstance(item.payload, dict) else None
+            if not tid or not _is_strict_int(raw_qty) or int(raw_qty) < 0:
+                self._record_outbox_failure(
+                    item,
+                    "invalid DISPATCH_CONFIRM payload",
+                    failure_class="invalid_payload",
+                    permanent=True,
+                    now=effective_now,
+                )
+                logger.error(
+                    "[%s] invalid DISPATCH_CONFIRM payload for event %d",
+                    self.store_id,
+                    item.event_id,
+                    extra={"event": "dispatch_confirm_invalid_payload", "fields": {"store_id": self.store_id, "event_id": item.event_id}},
+                )
+                return False, False
+            shipped_qty = int(raw_qty)
+            response, status, error = self._request_with_retry(
+                "POST",
+                f"/api/v1/transfers/{tid}/dispatched",
+                json_body={"shipped_qty": shipped_qty},
+                headers={"Content-Type": "application/json"},
+            )
+            if response is not None and 200 <= response.status_code < 300:
+                try:
+                    ack = response.json()
+                except ValueError:
+                    ack = None
+                if _valid_dispatch_ack(ack, tid, shipped_qty):
+                    self.ledger.mark_outbox_sent(item.event_id)
+                    return True, False
+                self._record_outbox_failure(
+                    item,
+                    "invalid dispatch acknowledgement",
+                    failure_class="invalid_ack",
+                    permanent=False,
+                    now=effective_now,
+                )
+                logger.error(
+                    "[%s] invalid dispatch ack for %s (kept in outbox)",
+                    self.store_id,
+                    tid,
+                    extra={
+                        "event": "dispatch_confirm_invalid_ack",
+                        "fields": {
+                            "store_id": self.store_id,
+                            "transfer_id": tid,
+                            "request_id": self.last_request_id,
+                        },
+                    },
+                )
+                return False, False
+            failure_class, permanent, stop = self._classify_outbox_http_failure(
+                item.kind,
+                status,
+                has_qty=True,
+            )
+            self._record_outbox_failure(
+                item,
+                error,
+                failure_class=failure_class,
+                permanent=permanent,
+                now=effective_now,
+            )
+            logger.warning(
+                "[%s] dispatch confirm failed for %s (%s; kept in outbox)",
+                self.store_id,
+                tid,
+                error,
+                extra={
+                    "event": "dispatch_confirm_conflict" if status == 409 else "dispatch_confirm_deferred",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "transfer_id": tid,
+                        "status": status,
+                        "failure_class": failure_class,
+                        "request_id": self.last_request_id,
+                    },
+                },
+            )
+            return False, stop
+
         if item.kind == "RECEIPT_CONFIRM":
-            tid = str(item.payload["transfer_id"])
+            raw_tid = item.payload.get("transfer_id") if isinstance(item.payload, dict) else None
+            tid = raw_tid.strip() if isinstance(raw_tid, str) else ""
+            if not tid:
+                self._record_outbox_failure(
+                    item,
+                    "invalid RECEIPT_CONFIRM payload",
+                    failure_class="invalid_payload",
+                    permanent=True,
+                    now=effective_now,
+                )
+                logger.error(
+                    "[%s] invalid RECEIPT_CONFIRM payload for event %d",
+                    self.store_id,
+                    item.event_id,
+                    extra={
+                        "event": "receipt_confirm_invalid_payload",
+                        "fields": {"store_id": self.store_id, "event_id": item.event_id},
+                    },
+                )
+                return False, False
+            has_qty = "received_qty" in item.payload and item.payload["received_qty"] is not None
+            expected_qty: Optional[int] = None
+            json_body: Optional[dict] = None
+            headers: Optional[Dict[str, str]] = None
+            if has_qty:
+                raw_recv = item.payload["received_qty"]
+                if not _is_strict_int(raw_recv) or int(raw_recv) < 0:
+                    self._record_outbox_failure(
+                        item,
+                        "invalid RECEIPT_CONFIRM payload",
+                        failure_class="invalid_payload",
+                        permanent=True,
+                        now=effective_now,
+                    )
+                    return False, False
+                expected_qty = int(raw_recv)
+                json_body = {"received_qty": expected_qty}
+                headers = {"Content-Type": "application/json"}
             response, status, error = self._request_with_retry(
                 "POST",
                 f"/api/v1/transfers/{tid}/received",
+                json_body=json_body,
+                headers=headers,
             )
             if response is not None and 200 <= response.status_code < 300:
-                self.ledger.mark_outbox_sent(item.event_id)
-                return True, False
-            if status == 404:
+                try:
+                    ack = response.json()
+                except ValueError:
+                    ack = None
+                if _valid_receipt_ack(ack, tid, expected_qty):
+                    self.ledger.mark_outbox_sent(item.event_id)
+                    return True, False
+                self._record_outbox_failure(
+                    item,
+                    "invalid receipt acknowledgement",
+                    failure_class="invalid_ack",
+                    permanent=False,
+                    now=effective_now,
+                )
+                logger.error(
+                    "[%s] invalid receipt ack for %s (kept in outbox)",
+                    self.store_id,
+                    tid,
+                    extra={
+                        "event": "receipt_confirm_invalid_ack",
+                        "fields": {
+                            "store_id": self.store_id,
+                            "transfer_id": tid,
+                            "request_id": self.last_request_id,
+                        },
+                    },
+                )
+                return False, False
+            if status == 404 and not has_qty:
                 logger.warning(
-                    "[%s] dropping receipt confirm for unknown transfer %s",
+                    "[%s] dropping legacy receipt confirm for unknown transfer %s",
                     self.store_id,
                     tid,
                     extra={"event": "receipt_confirm_dropped", "fields": {"store_id": self.store_id, "transfer_id": tid}},
                 )
                 self.ledger.mark_outbox_sent(item.event_id)
                 return False, False
-            self.ledger.mark_outbox_failed(item.event_id, error)
+            failure_class, permanent, stop = self._classify_outbox_http_failure(
+                item.kind,
+                status,
+                has_qty=has_qty,
+            )
+            self._record_outbox_failure(
+                item,
+                error,
+                failure_class=failure_class,
+                permanent=permanent,
+                now=effective_now,
+            )
             logger.warning(
                 "[%s] receipt confirm deferred for %s (%s)",
                 self.store_id,
@@ -574,11 +1089,12 @@ class EdgeNode:
                     "fields": {
                         "store_id": self.store_id,
                         "transfer_id": tid,
+                        "status": status,
+                        "failure_class": failure_class,
                         "request_id": self.last_request_id,
                     },
                 },
             )
-            stop = status is None or status in RETRYABLE_HTTP_STATUSES or status in {401, 403}
             return False, stop
 
         if item.kind == "SALES_BATCH":
@@ -591,7 +1107,18 @@ class EdgeNode:
             if response is not None and 200 <= response.status_code < 300:
                 self.ledger.mark_outbox_sent(item.event_id)
                 return True, False
-            self.ledger.mark_outbox_failed(item.event_id, error)
+            failure_class, permanent, stop = self._classify_outbox_http_failure(
+                item.kind,
+                status,
+                has_qty=False,
+            )
+            self._record_outbox_failure(
+                item,
+                error,
+                failure_class=failure_class,
+                permanent=permanent,
+                now=effective_now,
+            )
             logger.warning(
                 "[%s] sales replay deferred (%s)",
                 self.store_id,
@@ -600,21 +1127,56 @@ class EdgeNode:
                     "event": "sales_replay_deferred",
                     "fields": {
                         "store_id": self.store_id,
+                        "status": status,
+                        "failure_class": failure_class,
                         "request_id": self.last_request_id,
                     },
                 },
             )
-            stop = status is None or status in RETRYABLE_HTTP_STATUSES or status in {401, 403}
             return False, stop
 
-        self.ledger.mark_outbox_failed(item.event_id, f"unknown outbox kind {item.kind}")
+        self._record_outbox_failure(
+            item,
+            f"unknown outbox kind {item.kind}",
+            failure_class="invalid_payload",
+            permanent=True,
+            now=effective_now,
+        )
         return False, False
 
-    def _confirm_receipt(self, transfer_id: str) -> None:
+    def _confirm_dispatch(self, transfer_id: str, shipped_qty: int) -> None:
+        """Best-effort dispatch confirmation used only when persistence is disabled."""
+        response, _status, error = self._request_with_retry(
+            "POST",
+            f"/api/v1/transfers/{transfer_id}/dispatched",
+            json_body={"shipped_qty": int(shipped_qty)},
+            headers={"Content-Type": "application/json"},
+        )
+        if response is None or not (200 <= response.status_code < 300):
+            logger.warning(
+                "[%s] dispatch confirm failed for %s (%s)",
+                self.store_id,
+                transfer_id,
+                error,
+                extra={
+                    "event": "dispatch_confirm_failed",
+                    "fields": {
+                        "store_id": self.store_id,
+                        "transfer_id": transfer_id,
+                        "request_id": self.last_request_id,
+                    },
+                },
+            )
+
+    def _confirm_receipt(self, transfer_id: str, received_qty: Optional[int] = None) -> None:
         """Best-effort receipt confirmation used only when persistence is disabled."""
+        json_body = {"received_qty": int(received_qty)} if received_qty is not None else None
+        headers = {"Content-Type": "application/json"} if json_body is not None else None
         response, status, error = self._request_with_retry(
             "POST",
             f"/api/v1/transfers/{transfer_id}/received",
+            json_body=json_body,
+            headers=headers,
         )
         if response is None or not (200 <= response.status_code < 300):
             logger.warning(
@@ -653,12 +1215,15 @@ class EdgeNode:
                         OutboxItem(
                             dedupe_key=f"receipt:{shipment.reference}",
                             kind="RECEIPT_CONFIRM",
-                            payload={"transfer_id": shipment.reference},
+                            payload={
+                                "transfer_id": shipment.reference,
+                                "received_qty": int(shipment.quantity),
+                            },
                             sim_day=self.inventory.sim_day,
                         )
                     )
                 else:
-                    self._confirm_receipt(shipment.reference)
+                    self._confirm_receipt(shipment.reference, shipment.quantity)
 
         lost = self.inventory.sell_one_day()
         orders = self.inventory.supplier_review()

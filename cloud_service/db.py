@@ -74,6 +74,15 @@ store_metrics = Table(
     Column("payload", Text, nullable=False),
 )
 
+store_metrics_by_day = Table(
+    "store_metrics_by_day",
+    metadata,
+    Column("store_id", String(64), primary_key=True),
+    Column("sim_day", Integer, primary_key=True, index=True),
+    Column("updated_at", String(40), nullable=False),
+    Column("payload", Text, nullable=False),
+)
+
 transfers = Table(
     "transfers",
     metadata,
@@ -93,7 +102,51 @@ transfers = Table(
     Column("decided_at", String(40), nullable=True),
     Column("decision_note", Text, nullable=True),
     Column("expires_after_day", Integer, nullable=True),
+    Column("shipped_qty", Integer, nullable=True),
+    Column("dispatched_at", String(40), nullable=True),
+    Column("received_qty", Integer, nullable=True),
+    Column("received_at", String(40), nullable=True),
     Column("payload", Text, nullable=False),
+    CheckConstraint(
+        "status IN ('PROPOSED', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED', 'DISPATCHED', 'RECEIVED')",
+        name="ck_transfers_status_valid",
+    ),
+    CheckConstraint("quantity > 0", name="ck_transfers_quantity_positive"),
+    CheckConstraint(
+        "shipped_qty IS NULL OR shipped_qty >= 0",
+        name="ck_transfers_shipped_qty_non_negative",
+    ),
+    CheckConstraint(
+        "received_qty IS NULL OR received_qty >= 0",
+        name="ck_transfers_received_qty_non_negative",
+    ),
+    CheckConstraint(
+        "shipped_qty IS NULL OR shipped_qty <= quantity",
+        name="ck_transfers_shipped_lte_quantity",
+    ),
+    CheckConstraint(
+        "status <> 'DISPATCHED' OR shipped_qty IS NULL OR shipped_qty > 0",
+        name="ck_transfers_dispatched_shipped_qty",
+    ),
+    CheckConstraint(
+        "status <> 'CANCELLED' OR (shipped_qty IS NOT NULL AND shipped_qty = 0)",
+        name="ck_transfers_cancelled_shipped_qty",
+    ),
+    CheckConstraint(
+        "status <> 'RECEIVED' "
+        "OR (shipped_qty IS NULL AND received_qty IS NULL) "
+        "OR (shipped_qty IS NOT NULL AND shipped_qty > 0 AND received_qty IS NOT NULL AND received_qty >= 0)",
+        name="ck_transfers_received_accounting",
+    ),
+    CheckConstraint(
+        "(shipped_qty IS NULL AND dispatched_at IS NULL) "
+        "OR (shipped_qty IS NOT NULL AND dispatched_at IS NOT NULL)",
+        name="ck_transfers_shipped_dispatched_pair",
+    ),
+    CheckConstraint(
+        "received_qty IS NULL OR received_at IS NOT NULL",
+        name="ck_transfers_received_timestamp",
+    ),
 )
 
 delivery_log = Table(
@@ -107,6 +160,38 @@ delivery_log = Table(
     ),
     Column("store_id", String(64), primary_key=True),
     Column("delivered_at", String(40), nullable=False),
+)
+
+delivery_acknowledgements = Table(
+    "delivery_acknowledgements",
+    metadata,
+    Column(
+        "transfer_id",
+        String(64),
+        ForeignKey("transfers.transfer_id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("store_id", String(64), primary_key=True),
+    Column("stage", String(16), primary_key=True),
+    Column("delivery_id", String(160), nullable=False, unique=True),
+    Column("acknowledged_at", String(40), nullable=False),
+    CheckConstraint("stage IN ('DONOR_OUT', 'RECEIVER_IN')", name="ck_delivery_ack_stage"),
+)
+
+delivery_offers = Table(
+    "delivery_offers",
+    metadata,
+    Column(
+        "transfer_id",
+        String(64),
+        ForeignKey("transfers.transfer_id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("store_id", String(64), primary_key=True),
+    Column("stage", String(16), primary_key=True),
+    Column("delivery_id", String(160), nullable=False, unique=True),
+    Column("offered_at", String(40), nullable=False),
+    CheckConstraint("stage IN ('DONOR_OUT', 'RECEIVER_IN')", name="ck_delivery_offers_stage"),
 )
 
 coordination_runs = Table(

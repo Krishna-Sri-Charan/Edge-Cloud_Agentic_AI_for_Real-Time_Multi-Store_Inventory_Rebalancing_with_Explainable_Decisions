@@ -133,6 +133,8 @@ class LocalInventory:
         which protects the simulation from negative stock if the cloud's view
         was slightly stale.
         """
+        if isinstance(quantity, bool) or quantity <= 0:
+            raise ValueError(f"dispatch quantity must be a positive integer, got {quantity!r}")
         state = self.products[product_id]
         shipped = int(min(quantity, state.on_hand))
         state.on_hand -= shipped

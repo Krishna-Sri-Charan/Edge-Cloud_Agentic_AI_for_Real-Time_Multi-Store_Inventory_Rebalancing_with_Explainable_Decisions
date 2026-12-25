@@ -115,6 +115,12 @@ AUTH_MATRIX = [
     ("POST", "/api/v1/sales", {"none": 401, "wrong": 401, "store_s1": 200, "other_store": 401, "admin": 401}),
     # Forecast accepts matching store key or admin key
     ("POST", "/api/v1/forecast", {"none": 401, "wrong": 401, "store_s1": 200, "other_store": 401, "admin": 200}),
+    # Transfer dispatch confirmation accepts donor (S3) only; rejects receiver/other/admin
+    (
+        "POST",
+        "/api/v1/transfers/TX-S3-S1/dispatched",
+        {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "donor_s3": 200, "admin": 401},
+    ),
     # Transfer receipt confirmation accepts receiver (S1) only; rejects donor/other/admin
     (
         "POST",
@@ -152,10 +158,14 @@ def test_endpoint_auth_matrix(
 
     for case, expected_status in expected_by_case.items():
         cloud_main.state.reset()
-        # Seed S1 state/metrics and one S3->S1 transfer so /coordinate, /received, and approval routes return 200.
-        if path in ("/api/v1/coordinate", "/api/v1/transfers/TX-S3-S1/received"):
+        # Seed S1 state/metrics and one S3->S1 transfer so /coordinate, /dispatched, /received, and approval routes return 200.
+        if path == "/api/v1/coordinate":
             client.post("/api/v1/state", json=make_state_payload("S1"), headers={"X-API-Key": S1_KEY})
-            _seed_transfer("TX-S3-S1")
+        elif path == "/api/v1/transfers/TX-S3-S1/dispatched":
+            _seed_transfer("TX-S3-S1", status="APPROVED")
+        elif path == "/api/v1/transfers/TX-S3-S1/received":
+            _seed_transfer("TX-S3-S1", status="APPROVED")
+            cloud_main.state.record_dispatch("TX-S3-S1", 12)
         elif path in ("/api/v1/transfers/TX-S3-S1/approve", "/api/v1/transfers/TX-S3-S1/reject"):
             _seed_transfer("TX-S3-S1", status="PROPOSED")
 
@@ -166,6 +176,10 @@ def test_endpoint_auth_matrix(
             kwargs["json"] = _sample_sales_payload("S1")
         elif path == "/api/v1/forecast":
             kwargs["json"] = _sample_forecast_payload("S1")
+        elif path == "/api/v1/transfers/TX-S3-S1/dispatched":
+            kwargs["json"] = {"shipped_qty": 12}
+        elif path == "/api/v1/transfers/TX-S3-S1/received":
+            kwargs["json"] = {"received_qty": 12}
         elif path in ("/api/v1/transfers/TX-S3-S1/approve", "/api/v1/transfers/TX-S3-S1/reject"):
             kwargs["json"] = {"approver": "alice", "note": "Reviewed explanation"}
 
