@@ -4,16 +4,68 @@ from __future__ import annotations
 
 from datetime import date
 import os
+import sys
 from typing import Callable, List
 
 import pytest
-from fastapi.testclient import TestClient
 
-import cloud_service.main as cloud_main
 import common.config as common_config
-from common.config import AppConfig, load_config
-from common.schemas import ProductState, StoreStateUpdate
-from ml_models.forecaster import DemandForecaster
+
+# Application env keys that must never leak from a developer's local .env (or shell)
+# into pytest. TEST_POSTGRES_URL is intentionally excluded so CI Postgres tests run.
+_ISOLATED_ENV_PREFIXES = ("STORE_KEY_",)
+_ISOLATED_ENV_KEYS = (
+    "API_KEY",
+    "ADMIN_API_KEY",
+    "DATABASE_URL",
+    "DB_AUTO_MIGRATE",
+    "DB_CONNECT_TIMEOUT",
+    "ENVIRONMENT",
+    "CORS_ORIGINS",
+    "MAX_REQUEST_BODY_BYTES",
+    "LOG_LEVEL",
+    "LOG_FORMAT",
+    "STALE_STORE_SECONDS",
+    "CLOUD_URL",
+    "DASHBOARD_TIMEOUT_SECONDS",
+    "EDGE_PERSIST_LEDGER",
+    "EDGE_LEDGER_DIR",
+    "EDGE_TICK_SECONDS",
+)
+
+
+def _noop_load_dotenv() -> None:
+    """Disable .env loading for the pytest process without altering production code."""
+
+
+def _is_isolated_env_key(name: str) -> bool:
+    return name in _ISOLATED_ENV_KEYS or name.startswith(_ISOLATED_ENV_PREFIXES)
+
+
+# Neutralize .env loading BEFORE importing cloud_service.main (which reads env at import time).
+common_config.load_dotenv_if_present = _noop_load_dotenv
+for _env_name in list(os.environ):
+    if _is_isolated_env_key(_env_name):
+        os.environ.pop(_env_name, None)
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import cloud_service.main as cloud_main  # noqa: E402
+from common.config import AppConfig, load_config  # noqa: E402
+from common.schemas import ProductState, StoreStateUpdate  # noqa: E402
+from ml_models.forecaster import DemandForecaster  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dotenv_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure every test runs without values loaded from a local .env file."""
+    monkeypatch.setattr(common_config, "load_dotenv_if_present", _noop_load_dotenv)
+    edge_mod = sys.modules.get("edge_service.main")
+    if edge_mod is not None and hasattr(edge_mod, "load_dotenv_if_present"):
+        monkeypatch.setattr(edge_mod, "load_dotenv_if_present", _noop_load_dotenv)
+    for env_name in list(os.environ):
+        if _is_isolated_env_key(env_name):
+            monkeypatch.delenv(env_name, raising=False)
 
 
 @pytest.fixture(scope="session")

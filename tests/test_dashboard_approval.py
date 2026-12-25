@@ -29,6 +29,7 @@ from dashboard.approval_client import (
     redact_secret,
     status_cell_style,
     submit_decision,
+    summarize_shortage_fallback,
     validate_decision_inputs,
 )
 
@@ -917,3 +918,139 @@ def test_dashboard_apptest_history_filter_shows_new_decision_and_full_audit_fiel
     assert list(hist_df2["ID"]) == ["TX-REJ-2", "TX-APP-1", "TX-EXP-0"]
     assert hist_df2.loc[hist_df2["ID"] == "TX-REJ-2", "Status"].iloc[0] == "REJECTED"
     assert hist_df2.loc[hist_df2["ID"] == "TX-REJ-2", "Note"].iloc[0] == "Supplier en route"
+
+
+def _metric_row(
+    store_id: str,
+    product_id: str,
+    *,
+    status: str,
+    stockout_risk: str = "LOW",
+    shortage_qty: float = 0.0,
+) -> dict:
+    return {
+        "store_id": store_id,
+        "store_name": store_id,
+        "product_id": product_id,
+        "product_name": product_id,
+        "on_hand": 50,
+        "in_transit": 0,
+        "available": 50,
+        "forecast_daily": [10.0, 10.0, 10.0],
+        "forecast_horizon_total": 30.0,
+        "avg_daily_demand": 10.0,
+        "days_of_cover": 2.0 if status == "SHORTAGE" else (5.0 if status == "LOW" else 10.0),
+        "safety_stock": 8.0,
+        "shortage_qty": shortage_qty,
+        "excess_qty": 20.0 if status == "EXCESS" else 0.0,
+        "projected_stockout_day": 2 if status == "SHORTAGE" else None,
+        "status": status,
+        "stockout_risk": stockout_risk,
+    }
+
+
+def test_shortage_fallback_helper_and_apptest_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    misleading = "Every store is above its minimum cover"
+    expected_stores = ["S1", "S2", "S3"]
+
+    # 1. Partial reporting: only S1 reporting, 15 LOW rows, MEDIUM risk, shortage_qty > 0, no alerts.
+    low_rows = [
+        _metric_row("S1", f"P{i:02d}", status="LOW", stockout_risk="MEDIUM", shortage_qty=20.0)
+        for i in range(1, 16)
+    ]
+    lvl, msg = summarize_shortage_fallback(low_rows, ["S1"], expected_stores)
+    assert lvl == "info"
+    assert "1/3" in msg
+    assert "15" in msg and "LOW" in msg
+    assert misleading not in msg
+
+    # 2. Pre-coordination shortage: only S1 reporting, at least one SHORTAGE row, no alerts.
+    shortage_rows = [
+        _metric_row("S1", "P01", status="SHORTAGE", stockout_risk="HIGH", shortage_qty=40.0),
+        _metric_row("S1", "P02", status="LOW", stockout_risk="MEDIUM", shortage_qty=15.0),
+    ]
+    lvl, msg = summarize_shortage_fallback(shortage_rows, ["S1"], expected_stores)
+    assert lvl == "warning"
+    assert "1 line is below minimum cover" in msg
+    assert misleading not in msg
+
+    # 3. Complete reporting with LOW rows (no SHORTAGE, no alerts).
+    all_low_rows = [
+        _metric_row("S1", "P01", status="LOW", stockout_risk="MEDIUM", shortage_qty=12.0),
+        _metric_row("S2", "P01", status="HEALTHY", stockout_risk="LOW", shortage_qty=0.0),
+        _metric_row("S3", "P01", status="EXCESS", stockout_risk="LOW", shortage_qty=0.0),
+    ]
+    lvl, msg = summarize_shortage_fallback(all_low_rows, expected_stores, expected_stores)
+    assert lvl == "info"
+    assert "below minimum cover" in msg
+    assert "1 line is LOW" in msg
+    assert misleading not in msg
+
+    # 4. Complete healthy reporting: all 3 stores, only HEALTHY/EXCESS rows, no alerts.
+    healthy_rows = [
+        _metric_row("S1", "P01", status="HEALTHY", stockout_risk="LOW", shortage_qty=5.0),
+        _metric_row("S2", "P01", status="HEALTHY", stockout_risk="LOW", shortage_qty=0.0),
+        _metric_row("S3", "P01", status="EXCESS", stockout_risk="LOW", shortage_qty=0.0),
+    ]
+    lvl, msg = summarize_shortage_fallback(healthy_rows, expected_stores, expected_stores)
+    assert lvl == "success"
+    assert msg == "No shortage alerts. Every store is above its minimum cover."
+
+    # Verify all four scenarios end-to-end through dashboard/app.py via AppTest.
+    monkeypatch.setenv("ADMIN_API_KEY", ADMIN_KEY)
+    monkeypatch.setenv("CLOUD_URL", "http://mock-cloud")
+
+    import streamlit as st
+
+    scenarios = [
+        ("partial_low", low_rows, ["S1"], "info"),
+        ("pre_coord_shortage", shortage_rows, ["S1"], "warning"),
+        ("complete_low", all_low_rows, expected_stores, "info"),
+        ("complete_healthy", healthy_rows, expected_stores, "success"),
+    ]
+    for _name, rows, reporting, expected_level in scenarios:
+        snap = _sample_snapshot(sim_day=1)
+        snap["stores_reporting"] = reporting
+        snap["metrics"] = rows
+        snap["alerts"] = []
+        st.cache_data.clear()
+        monkeypatch.setattr(
+            requests,
+            "get",
+            lambda url, _s=snap, **_kw: _FakeHttpResponse(
+                200,
+                {
+                    "status": "ok",
+                    "stale_threshold_seconds": 60,
+                    "database_ok": True,
+                    "pending_approvals_count": 0,
+                    "stores": [
+                        {"store_id": "S1", "status": "OK", "last_seen_seconds_ago": 1.0},
+                        {"store_id": "S2", "status": "OK", "last_seen_seconds_ago": 1.0},
+                        {"store_id": "S3", "status": "OK", "last_seen_seconds_ago": 1.0},
+                    ],
+                }
+                if "/api/v1/health/detailed" in str(url)
+                else _s,
+            ),
+        )
+        at = AppTest.from_file(str(Path(ROOT_DIR) / "dashboard" / "app.py"), default_timeout=20)
+        at.run()
+        assert not at.exception
+        all_success = [s.value for s in at.success]
+        all_info = [i.value for i in at.info]
+        all_warning = [w.value for w in at.warning]
+        if expected_level == "success":
+            assert any(misleading in m for m in all_success)
+        else:
+            assert all(misleading not in m for m in all_success + all_info + all_warning)
+            if expected_level == "warning":
+                assert any("1 line is below minimum cover" in m for m in all_warning)
+            elif _name == "partial_low":
+                assert any("1/3" in m and "15 lines are LOW" in m for m in all_info)
+            else:
+                assert any("1 line is LOW" in m for m in all_info)

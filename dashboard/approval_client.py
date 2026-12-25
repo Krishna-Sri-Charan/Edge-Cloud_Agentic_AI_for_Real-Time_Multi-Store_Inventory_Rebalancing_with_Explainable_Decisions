@@ -496,3 +496,64 @@ def summarize_store_health(
         "Coordination waits for every configured store to report."
     )
     return stale, missing, message
+
+
+def summarize_shortage_fallback(
+    metrics_rows: Optional[List[dict]],
+    stores_reporting: Optional[List[str]],
+    expected_store_ids: Optional[List[str]],
+) -> Tuple[str, str]:
+    """
+    Build ``(level, message)`` for the Alerts panel when no CRITICAL/WARNING
+    coordination alerts are present.
+
+    Priority:
+    1. Any ``status == "SHORTAGE"`` row -> ``warning`` (never conflate ``shortage_qty > 0``).
+    2. Fewer than all configured stores reporting -> ``info`` with ``reported/expected``
+       count and ``LOW`` line count when nonzero.
+    3. Any ``status == "LOW"`` row -> ``info`` noting zero lines below minimum cover and
+       the count below target cover.
+    4. Fully reporting network with no ``SHORTAGE``/``LOW`` rows -> ``success``.
+    """
+    rows = metrics_rows or []
+    reporting_set = {str(sid) for sid in (stores_reporting or []) if str(sid).strip()}
+    expected_set = {str(sid) for sid in (expected_store_ids or []) if str(sid).strip()}
+
+    shortage_count = sum(
+        1
+        for row in rows
+        if isinstance(row, dict) and str(row.get("status", "")).upper() == "SHORTAGE"
+    )
+    low_count = sum(
+        1
+        for row in rows
+        if isinstance(row, dict) and str(row.get("status", "")).upper() == "LOW"
+    )
+
+    if shortage_count > 0:
+        line_word = "line is" if shortage_count == 1 else "lines are"
+        return (
+            "warning",
+            f"{shortage_count} {line_word} below minimum cover; "
+            "coordination alerts may be awaiting full network reporting.",
+        )
+
+    if expected_set and (expected_set - reporting_set):
+        reported_count = len(expected_set & reporting_set)
+        base = (
+            f"No shortage alerts yet; waiting for all configured stores to report "
+            f"({reported_count}/{len(expected_set)})."
+        )
+        if low_count > 0:
+            line_word = "line is" if low_count == 1 else "lines are"
+            return "info", f"{base} {low_count} {line_word} LOW (below target cover)."
+        return "info", base
+
+    if low_count > 0:
+        line_word = "line is" if low_count == 1 else "lines are"
+        return (
+            "info",
+            f"No lines below minimum cover; {low_count} {line_word} LOW (below target cover).",
+        )
+
+    return "success", "No shortage alerts. Every store is above its minimum cover."

@@ -41,6 +41,7 @@ from dashboard.approval_client import (  # noqa: E402
     next_history_status_filter,
     status_cell_style,
     submit_decision,
+    summarize_shortage_fallback,
     summarize_store_health,
 )
 
@@ -267,7 +268,17 @@ def _render_dashboard_body() -> None:
         for a in (critical + warnings)[:8]:
             (st.error if a["level"] == "CRITICAL" else st.warning)(a["message"])
         if not critical and not warnings:
-            st.success("No shortage alerts. Every store is above its minimum cover.")
+            fallback_level, fallback_message = summarize_shortage_fallback(
+                snapshot.get("metrics", []),
+                snapshot.get("stores_reporting", []),
+                cfg.store_ids,
+            )
+            if fallback_level == "warning":
+                st.warning(fallback_message)
+            elif fallback_level == "info":
+                st.info(fallback_message)
+            else:
+                st.success(fallback_message)
     with alert_cols[1]:
         for a in info[:8]:
             st.info(a["message"])
