@@ -50,7 +50,7 @@ alembic current
 unset DATABASE_URL
 ```
 
-Expected current revision: `0002_transfer_approval (head)`.
+Expected current revision: **`0007_transfer_check_constraints (head)`** *(historical Phase 12B Gate C migrated to `0002_transfer_approval`; see Section 8 for the Phase 13C production state)*.
 
 ---
 
@@ -84,7 +84,10 @@ Verify:
 Trigger rollback if: startup crash, `/health` non-200 > 2 min, `database_ok: false`, or unexpected `401`/`503` on valid keys.
 
 1. In Render dashboard, redeploy the previous known-good commit (`2815164` or prior Phase 11 commit).
-2. Phase 12A introduces **no schema changes**; if rolling back a future schema migration, run `alembic downgrade -1` manually.
+2. Phase 12A introduces **no schema changes**. Application rollback does **not** authorize database schema rollback. **Production PostgreSQL must not be downgraded under the current policy** (see Section 8). In **isolated development/test databases only**, a manual `alembic downgrade -1` may be run after taking a verified backup; note the migration constraints below:
+   - Downgrading past `0004_store_metrics_by_day`, `0005_delivery_acknowledgements`, or `0006_delivery_offers` irreversibly drops exact-day metric history, durable delivery acknowledgements, or delivery offer proofs.
+   - Downgrading `0003_transfer_dispatch_accounting` refuses to run (`RuntimeError`) when any `CANCELLED` rows or non-NULL dispatch/receipt accounting fields exist; never rewrite `CANCELLED` rows or delete accounting history to force a downgrade.
+   - Downgrading `0002_transfer_approval` irreversibly rewrites `APPROVED` rows to `PENDING` and drops human approval audit metadata.
 3. Confirm `GET /health` returns HTTP `200`. Edge nodes keep trading safely against their local SQLite ledgers during any cloud outage/rollback.
 
 ---
@@ -138,3 +141,32 @@ Six genuine, redacted browser captures from the isolated local approval-enabled 
 - Executed `scripts/run_soak_test.py --days 30 --tick-seconds 0.5 --max-runtime-seconds 600 --stale-store-seconds 4 --keep-workdir` (isolated local SQLite cloud + 3 edges).
 - Verified: `30` simulated days in `112.28 s` wall clock (`< 600 s`), `0` unhandled errors, `0` HTTP `500`, `0` secret leaks, outbox queued (peak `1`) and drained (`0` pending), `0` duplicate applied transfers, concurrent approval `[200, 409]`, `STALE` detected, `S1` resumed day `5 → 30` without reset, SQLite integrity passed, 3 edge DBs `57,344` bytes each (`< 5 MB`), `157` valid / `0` invalid JSON log lines, supplemental `121/121` `X-Request-ID` coverage (`100%`), and `S1`/`S2`/`S3` days `1–30` with `0` resets.
 - **Exception (`NOT VERIFIED`):** Memory RSS growth `< 25%` remains **`NOT VERIFIED`** because `Get-CimInstance` was blocked in the sandbox (`RSS_SAMPLES=0`).
+
+---
+
+## 8. Phase 13B/13C Production State, Stage 2B Closeout & Operational Freeze
+
+- **Merged baseline:** PR #13 squash-merged to `phase-1-test-foundation` at `237811c402fef871519d5808a4af385e306db841` (`237811c4`); GitHub Actions run `51844322839` passed all 6 jobs (incl. PostgreSQL 16 integration on 4 isolated DBs, 6 tests, 0 skips).
+- **Production Neon schema & health (verified):**
+  - Alembic revision: **`0007_transfer_check_constraints`**; `alembic_version.version_num` is `VARCHAR(64)`.
+  - Required tables present: `store_metrics_by_day` (`0` rows), `delivery_acknowledgements` (`0` rows), `delivery_offers` (`0` rows).
+  - All `10` `transfers` `CHECK` constraints exist and are validated (`convalidated = true`).
+  - Historical `transfers`: `39` unique rows (`31 RECEIVED`, `8 DISPATCHED`; `2,112` recommended units); all 4 historical accounting columns (`shipped_qty`, `dispatched_at`, `received_qty`, `received_at`) remain `NULL`. Legacy `delivery_log` holds `70` rows (software log only; not proof of physical delivery).
+  - Render public `/health` and authenticated `/api/v1/health/detailed` passed with **`DB_AUTO_MIGRATE=false`**. Store freshness reported `STALE` because edge agents remained frozen — expected, not a migration or application failure.
+- **Stage 2B simulation closeout (verified + owner-attested):**
+  - Provenance verdict `SIMULATION-ONLY SUPPORTED` (Phase 13C-37A); owner confirmed nobody executed real-world stock movements based on Stage 2B recommendations.
+  - Historical classifications preserved as-is: `22` matched `OUT`/`IN` pairs (`1,001` u), `9` `S1→S2` mismatches (`612` u; donor `OUT=0`, receiver `IN=recommended_qty`), `7` positive `OUT`-only without receiver `IN` (`454` u), and `1` zero-actual `OUT`-only (`167be9ad28`, `S3→S1`, rec `45`, actual `0`).
+  - **Successful schema migration and health checks do NOT authorize production transfer operations to resume.**
+- **Mandatory operational freeze rules:**
+  - Keep **`DB_AUTO_MIGRATE=false`** in Render at all times.
+  - **Do not** downgrade production PostgreSQL.
+  - **Do not** rewrite, delete, or backfill the `39` historical `transfers` rows.
+  - **Do not** approve, dispatch, receive, or cancel transfer `167be9ad28`.
+  - **Do not** adjust `S2` by `612` units or invent receipts for the `7` positive `OUT`-only transfers (`454` units).
+  - **Do not** start edge agents against the existing `data/edge_S1.db`, `data/edge_S2.db`, or `data/edge_S3.db` files (`user_version=1`; current code expects schema version `3` and auto-migrates on startup) until consistent backups are archived.
+- **Evidence retention & offline backup requirement (outstanding):**
+  - Neon branch **`pre-13c-migration-backup`** exists (parent: production) — retain untouched.
+  - Copies of `data/edge_S1.db`, `data/edge_S2.db`, `data/edge_S3.db` and their `-wal`/`-shm` sidecars have **NOT YET BEEN COPIED** (archival is **incomplete**).
+  - Before offline archival, stop all processes using the SQLite files and use a SQLite-supported backup method (e.g., online backup API) or a verified offline copy, preserving originals and sidecars unchanged.
+  - Retain the Phase 13C-36C reconciliation memo and Phase 13C-37A provenance report.
+- **Future clean simulation baseline:** Requires completed edge backups, an isolated environment (e.g., fresh temp ledger directory or separate Neon branch), fresh edge schema `v3` initialization, and **separate explicit owner approval**.
