@@ -136,7 +136,7 @@ def _handle_decision_click(
 # Sidebar
 # --------------------------------------------------------------------------- #
 cfg = load_config()
-default_url = os.getenv("CLOUD_URL", cloud_base_url(cfg))
+default_url = os.getenv("CLOUD_URL", cloud_base_url(cfg, load_dotenv=True))
 
 st.sidebar.title("Controls")
 cloud_url = st.sidebar.text_input("Cloud service URL", value=default_url).rstrip("/")

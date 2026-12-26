@@ -104,6 +104,12 @@ Trigger rollback if: startup crash, `/health` non-200 > 2 min, `database_ok: fal
 .\.venv\Scripts\python.exe scripts\run_soak_test.py --days 30 --tick-seconds 0.5 --max-runtime-seconds 600
 ```
 
+**Edge startup safety & non-OneDrive ledger storage (Phase 14D-3):**
+- Direct CLI execution (`python -m edge_service.main`) **requires an explicit positive `--days <N>`**; omitting `--days` or passing `<= 0` exits with code `2` before opening any ledger or executing ticks.
+- `--reset-ledger` **requires `--confirm-reset-ledger`**; missing confirmation exits with code `2` (or raises `ValueError` in `EdgeNode`) before opening, migrating, or deleting any database rows.
+- `.env` is **not** loaded by default during edge startup or `cloud_base_url()` / `store_api_key()` resolution; pass `--load-dotenv` (CLI) or `load_dotenv=True` (API) to opt in explicitly.
+- **OneDrive storage guidance:** On Windows, avoid running active simulation ledgers inside OneDrive-synchronized folders (`data/`). Set `EDGE_LEDGER_DIR` or pass `--ledger-path` pointing to a local non-synced directory (for example, `C:\EdgeCloud-Ledgers\run-01\edge_S1.db`). Do not move or overwrite historical `data/edge_S1.db`–`S3.db` ledgers.
+
 ---
 
 ## 6. Browser QA & `DEL1` Screenshot Checklist (Phase 12B)

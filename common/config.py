@@ -267,9 +267,13 @@ def load_dotenv_if_present() -> None:
             os.environ.setdefault(key.strip(), value.strip())
 
 
-def cloud_base_url(cfg: AppConfig) -> str:
-    """CLOUD_URL from the environment wins over the value in the YAML file."""
-    load_dotenv_if_present()
+def cloud_base_url(cfg: AppConfig, *, load_dotenv: bool = False) -> str:
+    """CLOUD_URL from the environment wins over the value in the YAML file.
+
+    Does not load ``.env`` unless ``load_dotenv=True`` is explicitly requested.
+    """
+    if load_dotenv:
+        load_dotenv_if_present()
     return os.getenv("CLOUD_URL", cfg.cloud.base_url).rstrip("/")
 
 
@@ -279,9 +283,10 @@ def api_key() -> str:
     return os.getenv("API_KEY", "").strip()
 
 
-def environment() -> str:
+def environment(*, load_dotenv: bool = True) -> str:
     """Return normalized deployment environment ('development' or 'production')."""
-    load_dotenv_if_present()
+    if load_dotenv:
+        load_dotenv_if_present()
     raw = os.getenv("ENVIRONMENT", "").strip().lower()
     if not raw:
         return "development"
@@ -307,9 +312,13 @@ def store_api_keys() -> Dict[str, str]:
     return keys
 
 
-def store_api_key(store_id: str) -> str:
-    """Return the configured per-store secret for store_id, or empty string."""
-    load_dotenv_if_present()
+def store_api_key(store_id: str, *, load_dotenv: bool = False) -> str:
+    """Return the configured per-store secret for store_id, or empty string.
+
+    Does not load ``.env`` unless ``load_dotenv=True`` is explicitly requested.
+    """
+    if load_dotenv:
+        load_dotenv_if_present()
     return os.getenv(f"STORE_KEY_{store_id}", "").strip()
 
 
@@ -393,9 +402,10 @@ def db_connect_timeout(default: int = 10) -> int:
     return value
 
 
-def edge_persist_ledger(default: bool = True) -> bool:
+def edge_persist_ledger(default: bool = True, *, load_dotenv: bool = False) -> bool:
     """Whether the edge node persists its inventory ledger to local SQLite."""
-    load_dotenv_if_present()
+    if load_dotenv:
+        load_dotenv_if_present()
     raw = os.getenv("EDGE_PERSIST_LEDGER", "").strip().lower()
     if not raw:
         return default
@@ -408,9 +418,10 @@ def edge_persist_ledger(default: bool = True) -> bool:
     )
 
 
-def edge_ledger_dir(default: str = "data") -> Path:
+def edge_ledger_dir(default: str = "data", *, load_dotenv: bool = False) -> Path:
     """Resolve the directory used for per-store edge SQLite ledger files."""
-    load_dotenv_if_present()
+    if load_dotenv:
+        load_dotenv_if_present()
     raw = os.getenv("EDGE_LEDGER_DIR", "").strip() or default
     path = Path(raw)
     if not path.is_absolute():
@@ -432,9 +443,10 @@ def stale_store_seconds(default: int = 60) -> int:
     return value
 
 
-def log_level(default: str = "INFO") -> str:
+def log_level(default: str = "INFO", *, load_dotenv: bool = True) -> str:
     """Return configured log level name from LOG_LEVEL env var or config default."""
-    load_dotenv_if_present()
+    if load_dotenv:
+        load_dotenv_if_present()
     valid = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
     raw = os.getenv("LOG_LEVEL", "").strip().upper()
     candidate = raw or default.strip().upper()
@@ -443,12 +455,13 @@ def log_level(default: str = "INFO") -> str:
     return candidate
 
 
-def log_format(env: Optional[str] = None) -> str:
+def log_format(env: Optional[str] = None, *, load_dotenv: bool = True) -> str:
     """Return ``json`` or ``text`` from LOG_FORMAT env var (JSON default in production)."""
-    load_dotenv_if_present()
+    if load_dotenv:
+        load_dotenv_if_present()
     raw = os.getenv("LOG_FORMAT", "").strip().lower()
     if not raw:
-        resolved_env = env if env is not None else environment()
+        resolved_env = env if env is not None else environment(load_dotenv=load_dotenv)
         return "json" if resolved_env == "production" else "text"
     if raw not in {"json", "text"}:
         raise ValueError(f"Invalid LOG_FORMAT={raw!r}. Expected 'json' or 'text'")
