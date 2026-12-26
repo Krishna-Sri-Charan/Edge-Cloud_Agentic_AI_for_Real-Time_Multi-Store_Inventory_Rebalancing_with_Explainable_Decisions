@@ -20,6 +20,7 @@ import json
 import threading
 import zlib
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from typing import Callable, Dict, List, Optional, Protocol, runtime_checkable
 
@@ -31,11 +32,14 @@ from cloud_service.db import (
     cloud_runtime,
     coordination_runs,
     create_db_engine,
+    delivery_acknowledgements,
     delivery_log,
+    delivery_offers,
     normalize_database_url,
     run_migrations,
     sales_events,
     store_metrics,
+    store_metrics_by_day,
     store_state,
     transfers,
     verify_schema_present,
@@ -43,21 +47,17 @@ from cloud_service.db import (
 from common.schemas import (
     Alert,
     CoordinationResult,
+    DeliveryAckResponse,
+    DeliveryStage,
     ProductMetrics,
     SalesEvent,
     StoreStateUpdate,
     TransferRecommendation,
     TransferStatus,
+    make_delivery_id,
     utc_now,
 )
 
-# Transfers authorized to be delivered to donor and receiver edge nodes.
-# Both APPROVED (first store poll) and DISPATCHED (second store poll) remain
-# claimable once per store via delivery_log.
-_DELIVERABLE_STATUSES = (
-    TransferStatus.APPROVED.value,
-    TransferStatus.DISPATCHED.value,
-)
 _EXECUTED_STATUSES = (
     TransferStatus.APPROVED.value,
     TransferStatus.DISPATCHED.value,
@@ -69,12 +69,54 @@ def _status_value(status: str | TransferStatus) -> str:
     return status.value if isinstance(status, TransferStatus) else str(status)
 
 
+def _is_eligible_for_ack(
+    rec: TransferRecommendation,
+    stage_enum: DeliveryStage,
+    *,
+    has_matching_offer: bool,
+) -> bool:
+    """Return True if a delivery ack is allowed currently or as a proven late retry."""
+    status = _status_value(rec.status)
+    if stage_enum == DeliveryStage.DONOR_OUT:
+        if status == TransferStatus.APPROVED.value:
+            return True
+        if not has_matching_offer:
+            return False
+        if status == TransferStatus.DISPATCHED.value:
+            return (
+                rec.shipped_qty is not None
+                and rec.shipped_qty > 0
+                and rec.dispatched_at is not None
+            )
+        if status == TransferStatus.CANCELLED.value:
+            return rec.shipped_qty == 0 and rec.dispatched_at is not None
+        return False
+
+    if (
+        status == TransferStatus.DISPATCHED.value
+        and rec.shipped_qty is not None
+        and rec.shipped_qty > 0
+    ):
+        return True
+    if not has_matching_offer:
+        return False
+    return (
+        status == TransferStatus.RECEIVED.value
+        and rec.shipped_qty is not None
+        and rec.shipped_qty > 0
+        and rec.dispatched_at is not None
+        and rec.received_qty is not None
+        and rec.received_at is not None
+    )
+
+
 def _compute_approval_kpis(transfer_items: List[TransferRecommendation]) -> Dict[str, float]:
     """Compute status-split transfer counts and acceptance rate (Decision A4)."""
     proposed = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.PROPOSED.value)
     approved_exec = sum(1 for t in transfer_items if _status_value(t.status) in _EXECUTED_STATUSES)
     rejected = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.REJECTED.value)
     expired = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.EXPIRED.value)
+    cancelled = sum(1 for t in transfer_items if _status_value(t.status) == TransferStatus.CANCELLED.value)
     decided = approved_exec + rejected
     approval_rate = round(100.0 * approved_exec / decided, 2) if decided > 0 else 0.0
     return {
@@ -82,7 +124,47 @@ def _compute_approval_kpis(transfer_items: List[TransferRecommendation]) -> Dict
         "transfers_approved": float(approved_exec),
         "transfers_rejected": float(rejected),
         "transfers_expired": float(expired),
+        "transfers_cancelled": float(cancelled),
         "approval_rate": approval_rate,
+    }
+
+
+def _compute_accounting_kpis(
+    transfer_items: List[TransferRecommendation],
+    pending_delivery_acks_count: int,
+) -> Dict[str, float]:
+    """
+    Compute physical transfer-accounting KPIs without redefining legacy keys.
+
+    * ``units_shipped``: sum of non-NULL ``shipped_qty`` (never recommended qty).
+    * ``units_received``: sum of non-NULL ``received_qty`` (never shipped/recommended).
+    * ``dispatch_shortfall_units``: sum of ``max(0, quantity - shipped_qty)`` over
+      transfers with non-NULL ``shipped_qty`` (includes zero-shipped CANCELLED;
+      excludes APPROVED/PROPOSED/REJECTED/EXPIRED/legacy NULL).
+    * ``receipt_discrepancy_units``: sum of ``abs(received_qty - shipped_qty)``
+      over transfers where both values are non-NULL (absolute operational magnitude;
+      signed detail remains on ``ReceiptResponse.discrepancy_qty``).
+    * ``pending_delivery_acks_count``: durable delivery offers lacking a matching
+      acknowledgement on ``(transfer_id, store_id, stage, delivery_id)``.
+    """
+    units_shipped = 0
+    units_received = 0
+    dispatch_shortfall = 0
+    receipt_discrepancy = 0
+    for t in transfer_items:
+        if t.shipped_qty is not None:
+            units_shipped += int(t.shipped_qty)
+            dispatch_shortfall += max(0, int(t.quantity) - int(t.shipped_qty))
+        if t.received_qty is not None:
+            units_received += int(t.received_qty)
+        if t.shipped_qty is not None and t.received_qty is not None:
+            receipt_discrepancy += abs(int(t.received_qty) - int(t.shipped_qty))
+    return {
+        "units_shipped": float(units_shipped),
+        "units_received": float(units_received),
+        "dispatch_shortfall_units": float(dispatch_shortfall),
+        "receipt_discrepancy_units": float(receipt_discrepancy),
+        "pending_delivery_acks_count": float(pending_delivery_acks_count),
     }
 
 # Deterministic PostgreSQL advisory lock key for serializing coordination rounds.
@@ -111,7 +193,12 @@ class StateStoreProtocol(Protocol):
 
     def record_state(self, update: StoreStateUpdate) -> None: ...
     def get_state(self, store_id: str) -> Optional[StoreStateUpdate]: ...
-    def record_metrics(self, store_id: str, metrics: List[ProductMetrics]) -> None: ...
+    def record_metrics(
+        self,
+        store_id: str,
+        metrics: List[ProductMetrics],
+        sim_day: Optional[int] = None,
+    ) -> None: ...
     def all_metrics(self) -> List[ProductMetrics]: ...
     def stores_reporting(self) -> List[str]: ...
     def all_stores_reported_day(self, expected_stores: List[str], day: int) -> bool: ...
@@ -122,7 +209,20 @@ class StateStoreProtocol(Protocol):
         expected_stores: List[str],
         coordinate_fn: Callable[[List[ProductMetrics]], CoordinationResult],
     ) -> Optional[CoordinationResult]: ...
+    def pending_deliveries_for(
+        self, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]: ...
+    def issue_deliveries_for(
+        self, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]: ...
     def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]: ...
+    def acknowledge_delivery(
+        self,
+        transfer_id: str,
+        store_id: str,
+        stage: DeliveryStage | str,
+        delivery_id: str,
+    ) -> tuple[str, Optional[DeliveryAckResponse]]: ...
     def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]: ...
     def record_decision(
         self,
@@ -134,6 +234,12 @@ class StateStoreProtocol(Protocol):
         current_sim_day: Optional[int] = None,
     ) -> tuple[str, Optional[TransferRecommendation]]: ...
     def expire_stale_transfers(self, current_sim_day: int) -> int: ...
+    def record_dispatch(
+        self, transfer_id: str, shipped_qty: int
+    ) -> tuple[str, Optional[TransferRecommendation]]: ...
+    def record_receipt(
+        self, transfer_id: str, received_qty: Optional[int] = None
+    ) -> tuple[str, Optional[TransferRecommendation]]: ...
     def mark_received_status(self, transfer_id: str) -> str: ...
     def mark_received(self, transfer_id: str) -> bool: ...
     def recent_transfers(
@@ -160,13 +266,17 @@ class InMemoryStateStore:
 
         self.latest_state: Dict[str, StoreStateUpdate] = {}
         self.latest_metrics: Dict[str, List[ProductMetrics]] = {}
+        self.latest_metrics_day: Dict[str, int] = {}
+        self.metrics_by_day: Dict[int, Dict[str, List[ProductMetrics]]] = {}
         self.last_seen_at: Dict[str, datetime] = {}
         self._last_result: Optional[CoordinationResult] = None
 
         # transfer_id -> recommendation (full audit log, newest last)
         self.transfer_log: Dict[str, TransferRecommendation] = {}
-        # store_id -> transfer_ids not yet handed to that edge node
-        self.undelivered: Dict[str, List[str]] = defaultdict(list)
+        # (transfer_id, store_id, stage) -> (delivery_id, offered_at)
+        self.delivery_offers: Dict[tuple[str, str, str], tuple[str, datetime]] = {}
+        # (transfer_id, store_id, stage) -> (delivery_id, acknowledged_at)
+        self.delivery_acks: Dict[tuple[str, str, str], tuple[str, datetime]] = {}
 
         self._last_coordinated_day: int = -1
         self._sim_day: int = 0
@@ -242,9 +352,33 @@ class InMemoryStateStore:
         with self._lock:
             return self.latest_state.get(store_id)
 
-    def record_metrics(self, store_id: str, metrics: List[ProductMetrics]) -> None:
+    def record_metrics(
+        self,
+        store_id: str,
+        metrics: List[ProductMetrics],
+        sim_day: Optional[int] = None,
+    ) -> None:
         with self._lock:
-            self.latest_metrics[store_id] = metrics
+            if sim_day is None:
+                state_update = self.latest_state.get(store_id)
+                if state_update is None:
+                    raise ValueError(
+                        f"Cannot record metrics for store '{store_id}' without sim_day or prior store state"
+                    )
+                effective_day = int(state_update.sim_day)
+            else:
+                if isinstance(sim_day, bool):
+                    raise ValueError("sim_day must be an integer, not bool")
+                effective_day = int(sim_day)
+            if effective_day < 0:
+                raise ValueError(f"sim_day must be >= 0, got {effective_day}")
+
+            snapshot = list(metrics)
+            self.metrics_by_day.setdefault(effective_day, {})[store_id] = snapshot
+            prev_day = self.latest_metrics_day.get(store_id)
+            if prev_day is None or effective_day >= prev_day:
+                self.latest_metrics[store_id] = snapshot
+                self.latest_metrics_day[store_id] = effective_day
 
     def all_metrics(self) -> List[ProductMetrics]:
         with self._lock:
@@ -258,24 +392,34 @@ class InMemoryStateStore:
             return sorted(self.latest_state.keys())
 
     def all_stores_reported_day(self, expected_stores: List[str], day: int) -> bool:
-        """True once every configured store has reported for `day`."""
+        """True once every expected store has a metrics snapshot for exactly `day`."""
+        expected = list(dict.fromkeys(expected_stores))
+        if not expected:
+            return True
         with self._lock:
-            return all(
-                sid in self.latest_state and self.latest_state[sid].sim_day >= day
-                for sid in expected_stores
-            )
+            day_bucket = self.metrics_by_day.get(int(day), {})
+            return all(sid in day_bucket for sid in expected)
+
+    def _load_metrics_for_day(self, expected_stores: List[str], day: int) -> List[ProductMetrics]:
+        expected = sorted(dict.fromkeys(expected_stores))
+        if not expected:
+            return []
+        day_bucket = self.metrics_by_day.get(int(day), {})
+        out: List[ProductMetrics] = []
+        for sid in expected:
+            if sid in day_bucket:
+                out.extend(day_bucket[sid])
+        return out
 
     # -------------------------------------------------------------- transfers
     def register_result(self, result: CoordinationResult) -> None:
-        """Store a coordination round and queue deliverable transfers for both stores."""
+        """Store a coordination round; eligible transfers stay pending until acknowledged."""
         with self._lock:
             self._last_result = result
             self._last_coordinated_day = result.sim_day
             for transfer in result.transfers:
-                self.transfer_log[transfer.transfer_id] = transfer
-                if _status_value(transfer.status) in _DELIVERABLE_STATUSES:
-                    self.undelivered[transfer.from_store_id].append(transfer.transfer_id)
-                    self.undelivered[transfer.to_store_id].append(transfer.transfer_id)
+                # Never overwrite an existing transfer audit record (parity with SQL ON CONFLICT DO NOTHING).
+                self.transfer_log.setdefault(transfer.transfer_id, transfer)
 
     def coordinate_once(
         self,
@@ -289,29 +433,123 @@ class InMemoryStateStore:
                 return self._last_result
             if not self.all_stores_reported_day(expected_stores, sim_day):
                 return None
-            result = coordinate_fn(self.all_metrics())
+            result = coordinate_fn(self._load_metrics_for_day(expected_stores, sim_day))
             self.register_result(result)
             return result
 
-    def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]:
+    def pending_deliveries_for(
+        self, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]:
         """
-        Return authorized transfers this store has not seen yet, and mark them delivered.
+        Return unacknowledged eligible deliveries for ``store_id`` without consuming them.
 
-        Only APPROVED (first store) and DISPATCHED (second store) transfers are
-        eligible. PROPOSED, REJECTED, and EXPIRED transfers are never returned.
+        * ``APPROVED`` transfers are deliverable ONLY to ``from_store_id`` (stage ``DONOR_OUT``).
+        * ``DISPATCHED`` transfers with ``shipped_qty > 0`` are deliverable ONLY to
+          ``to_store_id`` (stage ``RECEIVER_IN``). Legacy ``DISPATCHED`` rows with NULL
+          ``shipped_qty`` fail closed and are never delivered.
+        * All other statuses are never delivered.
         """
         with self._lock:
-            ids = self.undelivered.pop(store_id, [])
-            found = [
-                self.transfer_log[i]
-                for i in ids
-                if i in self.transfer_log
-                and _status_value(self.transfer_log[i].status) in _DELIVERABLE_STATUSES
-            ]
-            for t in found:
-                if _status_value(t.status) == TransferStatus.APPROVED.value:
-                    t.status = TransferStatus.DISPATCHED
+            found: List[tuple[TransferRecommendation, DeliveryStage, str]] = []
+            for t in self.transfer_log.values():
+                status = _status_value(t.status)
+                stage: Optional[DeliveryStage] = None
+                if status == TransferStatus.APPROVED.value and t.from_store_id == store_id:
+                    stage = DeliveryStage.DONOR_OUT
+                elif (
+                    status == TransferStatus.DISPATCHED.value
+                    and t.to_store_id == store_id
+                    and t.shipped_qty is not None
+                    and t.shipped_qty > 0
+                ):
+                    stage = DeliveryStage.RECEIVER_IN
+                if stage is None:
+                    continue
+                if (t.transfer_id, store_id, stage.value) in self.delivery_acks:
+                    continue
+                found.append((t, stage, make_delivery_id(t.transfer_id, store_id, stage)))
             return found
+
+    def issue_deliveries_for(
+        self, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]:
+        """Record conflict-safe delivery offers for eligible unacked transfers and return them."""
+        with self._lock:
+            items = self.pending_deliveries_for(store_id)
+            now_dt = utc_now()
+            for rec, stage, delivery_id in items:
+                key = (rec.transfer_id, store_id, stage.value)
+                self.delivery_offers.setdefault(key, (delivery_id, now_dt))
+            return items
+
+    def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]:
+        """Return unacknowledged eligible transfers for ``store_id`` without marking delivered."""
+        return [rec for rec, _stage, _did in self.pending_deliveries_for(store_id)]
+
+    def acknowledge_delivery(
+        self,
+        transfer_id: str,
+        store_id: str,
+        stage: DeliveryStage | str,
+        delivery_id: str,
+    ) -> tuple[str, Optional[DeliveryAckResponse]]:
+        """Idempotently record durable edge acknowledgement of a transfer delivery."""
+        try:
+            stage_enum = stage if isinstance(stage, DeliveryStage) else DeliveryStage(str(stage))
+        except ValueError:
+            return "invalid_stage", None
+
+        expected_id = make_delivery_id(transfer_id, store_id, stage_enum)
+        with self._lock:
+            transfer = self.transfer_log.get(transfer_id)
+            if transfer is None:
+                return "not_found", None
+            intended_store = (
+                transfer.from_store_id
+                if stage_enum == DeliveryStage.DONOR_OUT
+                else transfer.to_store_id
+            )
+            if store_id != intended_store:
+                return "unauthorized", None
+            if delivery_id != expected_id:
+                return "conflict", None
+
+            key = (transfer_id, store_id, stage_enum.value)
+            existing = self.delivery_acks.get(key)
+            if existing is not None:
+                existing_id, ack_at = existing
+                if existing_id == delivery_id:
+                    return (
+                        "ok",
+                        DeliveryAckResponse(
+                            transfer_id=transfer_id,
+                            store_id=store_id,
+                            stage=stage_enum,
+                            delivery_id=existing_id,
+                            acknowledged_at=ack_at,
+                        ),
+                    )
+                return "conflict", None
+
+            offer = self.delivery_offers.get(key)
+            has_matching_offer = offer is not None and offer[0] == delivery_id
+            if not _is_eligible_for_ack(
+                transfer, stage_enum, has_matching_offer=has_matching_offer
+            ):
+                return "invalid_state", None
+
+            ack_at = utc_now()
+            self.delivery_acks[key] = (delivery_id, ack_at)
+            return (
+                "ok",
+                DeliveryAckResponse(
+                    transfer_id=transfer_id,
+                    store_id=store_id,
+                    stage=stage_enum,
+                    delivery_id=delivery_id,
+                    acknowledged_at=ack_at,
+                ),
+            )
 
     def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]:
         with self._lock:
@@ -346,9 +584,6 @@ class InMemoryStateStore:
             transfer.decided_by = approver
             transfer.decided_at = utc_now()
             transfer.decision_note = note
-            if new_status == TransferStatus.APPROVED:
-                self.undelivered[transfer.from_store_id].append(transfer.transfer_id)
-                self.undelivered[transfer.to_store_id].append(transfer.transfer_id)
             return "ok", transfer
 
     def expire_stale_transfers(self, current_sim_day: int) -> int:
@@ -364,18 +599,74 @@ class InMemoryStateStore:
                     count += 1
             return count
 
-    def mark_received_status(self, transfer_id: str) -> str:
+    def record_dispatch(
+        self, transfer_id: str, shipped_qty: int
+    ) -> tuple[str, Optional[TransferRecommendation]]:
+        """Atomically record donor physical dispatch (idempotent on exact replay)."""
         with self._lock:
             transfer = self.transfer_log.get(transfer_id)
             if transfer is None:
-                return "not_found"
+                return "not_found", None
+            current = _status_value(transfer.status)
+            if current in (TransferStatus.DISPATCHED.value, TransferStatus.CANCELLED.value):
+                if transfer.shipped_qty is None:
+                    return "invalid_state", transfer
+                if transfer.shipped_qty == shipped_qty:
+                    return "ok", transfer
+                return "conflict", transfer
+            if current != TransferStatus.APPROVED.value:
+                return "invalid_state", transfer
+            if shipped_qty < 0 or shipped_qty > transfer.quantity:
+                return "exceeds_recommended", transfer
+            transfer.shipped_qty = int(shipped_qty)
+            transfer.dispatched_at = utc_now()
+            if shipped_qty > 0:
+                transfer.status = TransferStatus.DISPATCHED
+            else:
+                transfer.status = TransferStatus.CANCELLED
+            return "ok", transfer
+
+    def record_receipt(
+        self, transfer_id: str, received_qty: Optional[int] = None
+    ) -> tuple[str, Optional[TransferRecommendation]]:
+        """Atomically record transfer receipt (quantity-aware with legacy NULL compatibility)."""
+        with self._lock:
+            transfer = self.transfer_log.get(transfer_id)
+            if transfer is None:
+                return "not_found", None
             current = _status_value(transfer.status)
             if current == TransferStatus.RECEIVED.value:
-                return "ok"
-            if current not in _DELIVERABLE_STATUSES:
-                return "invalid_state"
+                if (
+                    transfer.shipped_qty is None
+                    and transfer.received_qty is None
+                    and received_qty is None
+                ):
+                    return "ok", transfer
+                if received_qty is not None and transfer.received_qty == received_qty:
+                    return "ok", transfer
+                return "conflict", transfer
+            if current != TransferStatus.DISPATCHED.value:
+                return "invalid_state", transfer
+            if transfer.shipped_qty is None:
+                # Legacy DISPATCHED transfer without recorded shipped_qty: allow empty body only.
+                if received_qty is not None:
+                    return "invalid_state", transfer
+                transfer.status = TransferStatus.RECEIVED
+                transfer.received_at = utc_now()
+                return "ok", transfer
+            if received_qty is None:
+                return "missing_received_qty", transfer
+            if transfer.shipped_qty <= 0:
+                return "invalid_state", transfer
+            if received_qty < 0:
+                return "invalid_received_qty", transfer
+            transfer.received_qty = int(received_qty)
+            transfer.received_at = utc_now()
             transfer.status = TransferStatus.RECEIVED
-            return "ok"
+            return "ok", transfer
+
+    def mark_received_status(self, transfer_id: str) -> str:
+        return self.record_receipt(transfer_id, received_qty=None)[0]
 
     def mark_received(self, transfer_id: str) -> bool:
         return self.mark_received_status(transfer_id) == "ok"
@@ -422,6 +713,12 @@ class InMemoryStateStore:
                 "units_lost_to_stockouts": float(self._total_units_lost),
             }
             result.update(_compute_approval_kpis(transfer_items))
+            pending_acks = sum(
+                1
+                for key, (offer_did, _offered_at) in self.delivery_offers.items()
+                if (ack := self.delivery_acks.get(key)) is None or ack[0] != offer_did
+            )
+            result.update(_compute_accounting_kpis(transfer_items, pending_acks))
             return result
 
     # ------------------------------------------------------------------ health
@@ -472,9 +769,12 @@ class InMemoryStateStore:
         with self._lock:
             self.latest_state.clear()
             self.latest_metrics.clear()
+            self.latest_metrics_day.clear()
+            self.metrics_by_day.clear()
             self.last_seen_at.clear()
             self.transfer_log.clear()
-            self.undelivered.clear()
+            self.delivery_offers.clear()
+            self.delivery_acks.clear()
             self._last_result = None
             self._last_coordinated_day = -1
             self._sim_day = 0
@@ -563,6 +863,18 @@ class SqlStateStore:
             rec.decision_note = row["decision_note"]
         if "expires_after_day" in row:
             rec.expires_after_day = row["expires_after_day"]
+        if "shipped_qty" in row:
+            rec.shipped_qty = row["shipped_qty"]
+        if "dispatched_at" in row:
+            rec.dispatched_at = (
+                datetime.fromisoformat(row["dispatched_at"]) if row["dispatched_at"] else None
+            )
+        if "received_qty" in row:
+            rec.received_qty = row["received_qty"]
+        if "received_at" in row:
+            rec.received_at = (
+                datetime.fromisoformat(row["received_at"]) if row["received_at"] else None
+            )
         return rec
 
     @staticmethod
@@ -574,6 +886,10 @@ class SqlStateStore:
             transfers.c.decided_at,
             transfers.c.decision_note,
             transfers.c.expires_after_day,
+            transfers.c.shipped_qty,
+            transfers.c.dispatched_at,
+            transfers.c.received_qty,
+            transfers.c.received_at,
             transfers.c.payload,
         )
 
@@ -588,15 +904,35 @@ class SqlStateStore:
         return out
 
     def _all_stores_reported_day(self, conn, expected_stores: List[str], day: int) -> bool:
-        if not expected_stores:
+        expected = list(dict.fromkeys(expected_stores))
+        if not expected:
             return True
+        found = set(
+            conn.execute(
+                select(store_metrics_by_day.c.store_id)
+                .where(store_metrics_by_day.c.sim_day == int(day))
+                .where(store_metrics_by_day.c.store_id.in_(expected))
+            ).scalars()
+        )
+        return len(found) == len(expected)
+
+    def _load_metrics_for_day(
+        self, conn, expected_stores: List[str], day: int
+    ) -> List[ProductMetrics]:
+        expected = sorted(dict.fromkeys(expected_stores))
+        if not expected:
+            return []
         rows = conn.execute(
-            select(store_state.c.store_id, store_state.c.sim_day).where(
-                store_state.c.store_id.in_(expected_stores)
-            )
-        ).all()
-        by_store = {sid: sd for sid, sd in rows}
-        return all(sid in by_store and by_store[sid] >= day for sid in expected_stores)
+            select(store_metrics_by_day.c.payload)
+            .where(store_metrics_by_day.c.sim_day == int(day))
+            .where(store_metrics_by_day.c.store_id.in_(expected))
+            .order_by(store_metrics_by_day.c.store_id.asc())
+        ).scalars()
+        out: List[ProductMetrics] = []
+        for raw in rows:
+            for item in json.loads(raw):
+                out.append(ProductMetrics.model_validate(item))
+        return out
 
     def _load_last_result(self, conn) -> Optional[CoordinationResult]:
         run_row = conn.execute(
@@ -651,6 +987,14 @@ class SqlStateStore:
                     decided_at=transfer.decided_at.isoformat() if transfer.decided_at else None,
                     decision_note=transfer.decision_note,
                     expires_after_day=transfer.expires_after_day,
+                    shipped_qty=transfer.shipped_qty,
+                    dispatched_at=(
+                        transfer.dispatched_at.isoformat() if transfer.dispatched_at else None
+                    ),
+                    received_qty=transfer.received_qty,
+                    received_at=(
+                        transfer.received_at.isoformat() if transfer.received_at else None
+                    ),
                     payload=transfer.model_dump_json(),
                 )
                 # Never silently overwrite an existing transfer audit record.
@@ -774,27 +1118,70 @@ class SqlStateStore:
                 return None
             return StoreStateUpdate.model_validate_json(raw)
 
-    def record_metrics(self, store_id: str, metrics: List[ProductMetrics]) -> None:
+    def record_metrics(
+        self,
+        store_id: str,
+        metrics: List[ProductMetrics],
+        sim_day: Optional[int] = None,
+    ) -> None:
+        if sim_day is not None:
+            if isinstance(sim_day, bool):
+                raise ValueError("sim_day must be an integer, not bool")
+            explicit_day: Optional[int] = int(sim_day)
+            if explicit_day < 0:
+                raise ValueError(f"sim_day must be >= 0, got {explicit_day}")
+        else:
+            explicit_day = None
+
         now_iso = utc_now().isoformat()
         payload = json.dumps([m.model_dump(mode="json") for m in metrics])
         with self._lock:
             with self._engine.begin() as conn:
-                runtime = self._load_runtime_row(conn)
-                stmt = self._insert_for(store_metrics).values(
+                if explicit_day is None:
+                    row_day = conn.execute(
+                        select(store_state.c.sim_day).where(store_state.c.store_id == store_id)
+                    ).scalar_one_or_none()
+                    if row_day is None:
+                        raise ValueError(
+                            f"Cannot record metrics for store '{store_id}' without sim_day or prior store state"
+                        )
+                    effective_day = int(row_day)
+                    if effective_day < 0:
+                        raise ValueError(f"sim_day must be >= 0, got {effective_day}")
+                else:
+                    effective_day = explicit_day
+
+                history_stmt = self._insert_for(store_metrics_by_day).values(
                     store_id=store_id,
-                    sim_day=int(runtime["sim_day"]),
+                    sim_day=effective_day,
                     updated_at=now_iso,
                     payload=payload,
                 )
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=["store_id"],
+                history_stmt = history_stmt.on_conflict_do_update(
+                    index_elements=["store_id", "sim_day"],
                     set_={
-                        "sim_day": stmt.excluded.sim_day,
-                        "updated_at": stmt.excluded.updated_at,
-                        "payload": stmt.excluded.payload,
+                        "updated_at": history_stmt.excluded.updated_at,
+                        "payload": history_stmt.excluded.payload,
                     },
                 )
-                conn.execute(stmt)
+                conn.execute(history_stmt)
+
+                latest_stmt = self._insert_for(store_metrics).values(
+                    store_id=store_id,
+                    sim_day=effective_day,
+                    updated_at=now_iso,
+                    payload=payload,
+                )
+                latest_stmt = latest_stmt.on_conflict_do_update(
+                    index_elements=["store_id"],
+                    set_={
+                        "sim_day": latest_stmt.excluded.sim_day,
+                        "updated_at": latest_stmt.excluded.updated_at,
+                        "payload": latest_stmt.excluded.payload,
+                    },
+                    where=store_metrics.c.sim_day <= latest_stmt.excluded.sim_day,
+                )
+                conn.execute(latest_stmt)
 
     def all_metrics(self) -> List[ProductMetrics]:
         with self._engine.connect() as conn:
@@ -835,87 +1222,232 @@ class SqlStateStore:
                     return self._load_last_result(conn)
                 if not self._all_stores_reported_day(conn, expected_stores, sim_day):
                     return None
-                metrics = self._load_all_metrics(conn)
+                metrics = self._load_metrics_for_day(conn, expected_stores, sim_day)
                 result = coordinate_fn(metrics)
                 self._write_result(conn, result)
                 return result
 
-    def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]:
-        """
-        Atomically claim and return undelivered authorized transfers for ``store_id``.
+    def _pending_deliveries_query(self, store_id: str):
+        donor_unacked = (
+            (transfers.c.status == TransferStatus.APPROVED.value)
+            & (transfers.c.from_store_id == store_id)
+            & (
+                ~select(1)
+                .select_from(delivery_acknowledgements)
+                .where(
+                    (delivery_acknowledgements.c.transfer_id == transfers.c.transfer_id)
+                    & (delivery_acknowledgements.c.store_id == store_id)
+                    & (delivery_acknowledgements.c.stage == DeliveryStage.DONOR_OUT.value)
+                )
+                .exists()
+            )
+        )
+        receiver_unacked = (
+            (transfers.c.status == TransferStatus.DISPATCHED.value)
+            & (transfers.c.to_store_id == store_id)
+            & (transfers.c.shipped_qty.is_not(None))
+            & (transfers.c.shipped_qty > 0)
+            & (
+                ~select(1)
+                .select_from(delivery_acknowledgements)
+                .where(
+                    (delivery_acknowledgements.c.transfer_id == transfers.c.transfer_id)
+                    & (delivery_acknowledgements.c.store_id == store_id)
+                    & (delivery_acknowledgements.c.stage == DeliveryStage.RECEIVER_IN.value)
+                )
+                .exists()
+            )
+        )
+        return (
+            select(*self._transfer_select_columns())
+            .where(donor_unacked | receiver_unacked)
+            .order_by(transfers.c.seq.asc())
+        )
 
-        Filters to ``status IN ('APPROVED', 'DISPATCHED')`` so PROPOSED, REJECTED,
-        and EXPIRED transfers never reach an edge, while both donor and receiver
-        claim an APPROVED transfer exactly once via ``delivery_log``.
+    def _rows_to_pending_deliveries(
+        self, rows, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]:
+        out: List[tuple[TransferRecommendation, DeliveryStage, str]] = []
+        for row in rows:
+            rec = self._hydrate_transfer(row)
+            stage = (
+                DeliveryStage.DONOR_OUT
+                if rec.status == TransferStatus.APPROVED
+                else DeliveryStage.RECEIVER_IN
+            )
+            out.append((rec, stage, make_delivery_id(rec.transfer_id, store_id, stage)))
+        return out
+
+    def pending_deliveries_for(
+        self, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]:
+        """
+        Return unacknowledged eligible deliveries for ``store_id`` without consuming them.
+
+        Reads ONLY ``delivery_acknowledgements`` (never legacy ``delivery_log``), so a
+        lost HTTP response or edge crash safely redelivers on the next poll until the
+        edge explicitly acknowledges durable local application.
+        """
+        with self._engine.connect() as conn:
+            rows = conn.execute(self._pending_deliveries_query(store_id)).mappings().all()
+            return self._rows_to_pending_deliveries(rows, store_id)
+
+    def issue_deliveries_for(
+        self, store_id: str
+    ) -> List[tuple[TransferRecommendation, DeliveryStage, str]]:
+        """
+        Atomically lock eligible unacked transfer rows, record conflict-safe offers, and return them.
+
+        Lock order matches ``acknowledge_delivery``, ``record_dispatch``, and ``record_receipt``
+        (``transfers`` rows in ascending ``seq`` order first), with no global PostgreSQL lock.
+        On PostgreSQL, ``FOR UPDATE`` re-checks row eligibility under READ COMMITTED so a
+        concurrent dispatch/receipt transition cannot produce a stale offer.
         """
         now_iso = utc_now().isoformat()
-        with self._lock:
+        lock_ctx = self._lock if self._dialect == "sqlite" else nullcontext()
+        with lock_ctx:
             with self._engine.begin() as conn:
-                undelivered_select = (
-                    select(
-                        transfers.c.transfer_id,
-                    )
-                    .where(
-                        (transfers.c.from_store_id == store_id)
-                        | (transfers.c.to_store_id == store_id)
-                    )
-                    .where(transfers.c.status.in_(_DELIVERABLE_STATUSES))
-                    .where(
-                        ~select(1)
-                        .select_from(delivery_log)
-                        .where(
-                            (delivery_log.c.transfer_id == transfers.c.transfer_id)
-                            & (delivery_log.c.store_id == store_id)
+                stmt = self._pending_deliveries_query(store_id)
+                if self._dialect == "postgresql":
+                    stmt = stmt.with_for_update()
+                rows = conn.execute(stmt).mappings().all()
+                items = self._rows_to_pending_deliveries(rows, store_id)
+                if items:
+                    offer_stmt = (
+                        self._insert_for(delivery_offers)
+                        .values(
+                            [
+                                {
+                                    "transfer_id": rec.transfer_id,
+                                    "store_id": store_id,
+                                    "stage": stage.value,
+                                    "delivery_id": delivery_id,
+                                    "offered_at": now_iso,
+                                }
+                                for rec, stage, delivery_id in items
+                            ]
                         )
-                        .exists()
+                        .on_conflict_do_nothing(
+                            index_elements=["transfer_id", "store_id", "stage"]
+                        )
                     )
-                    .order_by(transfers.c.seq.asc())
-                )
-                candidate_ids = list(conn.execute(undelivered_select).scalars())
-                if not candidate_ids:
-                    return []
+                    conn.execute(offer_stmt)
+                return items
 
-                claim_stmt = (
-                    self._insert_for(delivery_log)
+    def pop_transfers_for(self, store_id: str) -> List[TransferRecommendation]:
+        """Return unacknowledged eligible transfers for ``store_id`` without marking delivered."""
+        return [rec for rec, _stage, _did in self.pending_deliveries_for(store_id)]
+
+    def acknowledge_delivery(
+        self,
+        transfer_id: str,
+        store_id: str,
+        stage: DeliveryStage | str,
+        delivery_id: str,
+    ) -> tuple[str, Optional[DeliveryAckResponse]]:
+        """Atomically and idempotently record edge acknowledgement of a transfer delivery."""
+        try:
+            stage_enum = stage if isinstance(stage, DeliveryStage) else DeliveryStage(str(stage))
+        except ValueError:
+            return "invalid_stage", None
+
+        expected_id = make_delivery_id(transfer_id, store_id, stage_enum)
+        lock_ctx = self._lock if self._dialect == "sqlite" else nullcontext()
+        with lock_ctx:
+            with self._engine.begin() as conn:
+                stmt = select(*self._transfer_select_columns()).where(
+                    transfers.c.transfer_id == transfer_id
+                )
+                if self._dialect == "postgresql":
+                    stmt = stmt.with_for_update()
+                row = conn.execute(stmt).mappings().first()
+                if row is None:
+                    return "not_found", None
+                rec = self._hydrate_transfer(row)
+                intended_store = (
+                    rec.from_store_id
+                    if stage_enum == DeliveryStage.DONOR_OUT
+                    else rec.to_store_id
+                )
+                if store_id != intended_store:
+                    return "unauthorized", None
+                if delivery_id != expected_id:
+                    return "conflict", None
+
+                existing_stmt = select(
+                    delivery_acknowledgements.c.delivery_id,
+                    delivery_acknowledgements.c.acknowledged_at,
+                ).where(
+                    (delivery_acknowledgements.c.transfer_id == transfer_id)
+                    & (delivery_acknowledgements.c.store_id == store_id)
+                    & (delivery_acknowledgements.c.stage == stage_enum.value)
+                )
+                existing = conn.execute(existing_stmt).mappings().first()
+                if existing is not None:
+                    if existing["delivery_id"] == delivery_id:
+                        return (
+                            "ok",
+                            DeliveryAckResponse(
+                                transfer_id=transfer_id,
+                                store_id=store_id,
+                                stage=stage_enum,
+                                delivery_id=str(existing["delivery_id"]),
+                                acknowledged_at=datetime.fromisoformat(str(existing["acknowledged_at"])),
+                            ),
+                        )
+                    return "conflict", None
+
+                offer_did = conn.execute(
+                    select(delivery_offers.c.delivery_id).where(
+                        (delivery_offers.c.transfer_id == transfer_id)
+                        & (delivery_offers.c.store_id == store_id)
+                        & (delivery_offers.c.stage == stage_enum.value)
+                    )
+                ).scalar_one_or_none()
+                has_matching_offer = offer_did == delivery_id
+                if not _is_eligible_for_ack(
+                    rec, stage_enum, has_matching_offer=has_matching_offer
+                ):
+                    return "invalid_state", None
+
+                now_dt = utc_now()
+                insert_stmt = (
+                    self._insert_for(delivery_acknowledgements)
                     .values(
-                        [
-                            {
-                                "transfer_id": tid,
-                                "store_id": store_id,
-                                "delivered_at": now_iso,
-                            }
-                            for tid in candidate_ids
-                        ]
+                        transfer_id=transfer_id,
+                        store_id=store_id,
+                        stage=stage_enum.value,
+                        delivery_id=delivery_id,
+                        acknowledged_at=now_dt.isoformat(),
                     )
-                    .on_conflict_do_nothing(index_elements=["transfer_id", "store_id"])
-                    .returning(delivery_log.c.transfer_id)
+                    .on_conflict_do_nothing(index_elements=["transfer_id", "store_id", "stage"])
+                    .returning(delivery_acknowledgements.c.acknowledged_at)
                 )
-                claimed_ids = list(conn.execute(claim_stmt).scalars())
-                if not claimed_ids:
-                    return []
-
-                rows = conn.execute(
-                    select(*self._transfer_select_columns())
-                    .where(transfers.c.transfer_id.in_(claimed_ids))
-                    .order_by(transfers.c.seq.asc())
-                ).mappings().all()
-
-                out: List[TransferRecommendation] = []
-                for row in rows:
-                    rec = self._hydrate_transfer(row)
-                    if rec.status == TransferStatus.APPROVED:
-                        rec.status = TransferStatus.DISPATCHED
-                        conn.execute(
-                            sa_update(transfers)
-                            .where(transfers.c.transfer_id == rec.transfer_id)
-                            .where(transfers.c.status == TransferStatus.APPROVED.value)
-                            .values(
-                                status=TransferStatus.DISPATCHED.value,
-                                payload=rec.model_dump_json(),
-                            )
-                        )
-                    out.append(rec)
-                return out
+                inserted_ts = conn.execute(insert_stmt).scalar_one_or_none()
+                if inserted_ts is not None:
+                    return (
+                        "ok",
+                        DeliveryAckResponse(
+                            transfer_id=transfer_id,
+                            store_id=store_id,
+                            stage=stage_enum,
+                            delivery_id=delivery_id,
+                            acknowledged_at=datetime.fromisoformat(str(inserted_ts)),
+                        ),
+                    )
+                winner = conn.execute(existing_stmt).mappings().first()
+                if winner is not None and winner["delivery_id"] == delivery_id:
+                    return (
+                        "ok",
+                        DeliveryAckResponse(
+                            transfer_id=transfer_id,
+                            store_id=store_id,
+                            stage=stage_enum,
+                            delivery_id=str(winner["delivery_id"]),
+                            acknowledged_at=datetime.fromisoformat(str(winner["acknowledged_at"])),
+                        ),
+                    )
+                return "conflict", None
 
     def get_transfer(self, transfer_id: str) -> Optional[TransferRecommendation]:
         with self._engine.connect() as conn:
@@ -1034,7 +1566,10 @@ class SqlStateStore:
                         count += 1
                 return count
 
-    def mark_received_status(self, transfer_id: str) -> str:
+    def record_dispatch(
+        self, transfer_id: str, shipped_qty: int
+    ) -> tuple[str, Optional[TransferRecommendation]]:
+        """Atomically record donor physical dispatch (idempotent on exact replay)."""
         with self._lock:
             with self._engine.begin() as conn:
                 stmt = select(*self._transfer_select_columns()).where(
@@ -1044,22 +1579,136 @@ class SqlStateStore:
                     stmt = stmt.with_for_update()
                 row = conn.execute(stmt).mappings().first()
                 if row is None:
-                    return "not_found"
+                    return "not_found", None
                 rec = self._hydrate_transfer(row)
-                if rec.status == TransferStatus.RECEIVED:
-                    return "ok"
-                if rec.status.value not in _DELIVERABLE_STATUSES:
-                    return "invalid_state"
-                rec.status = TransferStatus.RECEIVED
-                conn.execute(
+                current = _status_value(rec.status)
+                if current in (TransferStatus.DISPATCHED.value, TransferStatus.CANCELLED.value):
+                    if rec.shipped_qty is None:
+                        return "invalid_state", rec
+                    if rec.shipped_qty == shipped_qty:
+                        return "ok", rec
+                    return "conflict", rec
+                if current != TransferStatus.APPROVED.value:
+                    return "invalid_state", rec
+                if shipped_qty < 0 or shipped_qty > rec.quantity:
+                    return "exceeds_recommended", rec
+                now_dt = utc_now()
+                new_status = (
+                    TransferStatus.DISPATCHED if shipped_qty > 0 else TransferStatus.CANCELLED
+                )
+                rec.shipped_qty = int(shipped_qty)
+                rec.dispatched_at = now_dt
+                rec.status = new_status
+                res = conn.execute(
                     sa_update(transfers)
                     .where(transfers.c.transfer_id == transfer_id)
+                    .where(transfers.c.status == TransferStatus.APPROVED.value)
                     .values(
-                        status=TransferStatus.RECEIVED.value,
+                        status=new_status.value,
+                        shipped_qty=int(shipped_qty),
+                        dispatched_at=now_dt.isoformat(),
                         payload=rec.model_dump_json(),
                     )
                 )
-                return "ok"
+                if res.rowcount != 1:
+                    latest = conn.execute(stmt).mappings().first()
+                    if latest is None:
+                        return "not_found", None
+                    latest_rec = self._hydrate_transfer(latest)
+                    if (
+                        latest_rec.shipped_qty == shipped_qty
+                        and latest_rec.status in (TransferStatus.DISPATCHED, TransferStatus.CANCELLED)
+                    ):
+                        return "ok", latest_rec
+                    return "conflict", latest_rec
+                return "ok", rec
+
+    def record_receipt(
+        self, transfer_id: str, received_qty: Optional[int] = None
+    ) -> tuple[str, Optional[TransferRecommendation]]:
+        """Atomically record transfer receipt (quantity-aware with legacy NULL compatibility)."""
+        with self._lock:
+            with self._engine.begin() as conn:
+                stmt = select(*self._transfer_select_columns()).where(
+                    transfers.c.transfer_id == transfer_id
+                )
+                if self._dialect == "postgresql":
+                    stmt = stmt.with_for_update()
+                row = conn.execute(stmt).mappings().first()
+                if row is None:
+                    return "not_found", None
+                rec = self._hydrate_transfer(row)
+                current = _status_value(rec.status)
+                if current == TransferStatus.RECEIVED.value:
+                    if rec.shipped_qty is None and rec.received_qty is None and received_qty is None:
+                        return "ok", rec
+                    if received_qty is not None and rec.received_qty == received_qty:
+                        return "ok", rec
+                    return "conflict", rec
+                if current != TransferStatus.DISPATCHED.value:
+                    return "invalid_state", rec
+                now_dt = utc_now()
+                if rec.shipped_qty is None:
+                    # Legacy DISPATCHED transfer without recorded shipped_qty: empty body only.
+                    if received_qty is not None:
+                        return "invalid_state", rec
+                    rec.status = TransferStatus.RECEIVED
+                    rec.received_at = now_dt
+                    res = conn.execute(
+                        sa_update(transfers)
+                        .where(transfers.c.transfer_id == transfer_id)
+                        .where(transfers.c.status == TransferStatus.DISPATCHED.value)
+                        .values(
+                            status=TransferStatus.RECEIVED.value,
+                            received_at=now_dt.isoformat(),
+                            payload=rec.model_dump_json(),
+                        )
+                    )
+                    if res.rowcount != 1:
+                        latest = conn.execute(stmt).mappings().first()
+                        if latest is None:
+                            return "not_found", None
+                        latest_rec = self._hydrate_transfer(latest)
+                        if (
+                            latest_rec.status == TransferStatus.RECEIVED
+                            and latest_rec.shipped_qty is None
+                            and latest_rec.received_qty is None
+                        ):
+                            return "ok", latest_rec
+                        return "conflict", latest_rec
+                    return "ok", rec
+                if received_qty is None:
+                    return "missing_received_qty", rec
+                if rec.shipped_qty <= 0:
+                    return "invalid_state", rec
+                if received_qty < 0:
+                    return "invalid_received_qty", rec
+                rec.received_qty = int(received_qty)
+                rec.received_at = now_dt
+                rec.status = TransferStatus.RECEIVED
+                res = conn.execute(
+                    sa_update(transfers)
+                    .where(transfers.c.transfer_id == transfer_id)
+                    .where(transfers.c.status == TransferStatus.DISPATCHED.value)
+                    .values(
+                        status=TransferStatus.RECEIVED.value,
+                        received_qty=int(received_qty),
+                        received_at=now_dt.isoformat(),
+                        payload=rec.model_dump_json(),
+                    )
+                )
+                if res.rowcount != 1:
+                    latest = conn.execute(stmt).mappings().first()
+                    if latest is None:
+                        return "not_found", None
+                    latest_rec = self._hydrate_transfer(latest)
+                    if latest_rec.status == TransferStatus.RECEIVED and latest_rec.received_qty == received_qty:
+                        return "ok", latest_rec
+                    return "conflict", latest_rec
+                return "ok", rec
+
+    def mark_received_status(self, transfer_id: str) -> str:
+        return self.record_receipt(transfer_id, received_qty=None)[0]
 
     def mark_received(self, transfer_id: str) -> bool:
         return self.mark_received_status(transfer_id) == "ok"
@@ -1118,8 +1767,50 @@ class SqlStateStore:
             approved_exec = sum(by_status.get(s, 0) for s in _EXECUTED_STATUSES)
             rejected = by_status.get(TransferStatus.REJECTED.value, 0)
             expired = by_status.get(TransferStatus.EXPIRED.value, 0)
+            cancelled = by_status.get(TransferStatus.CANCELLED.value, 0)
             decided = approved_exec + rejected
             approval_rate = round(100.0 * approved_exec / decided, 2) if decided > 0 else 0.0
+
+            acct = conn.execute(
+                select(
+                    transfers.c.quantity,
+                    transfers.c.shipped_qty,
+                    transfers.c.received_qty,
+                ).where(
+                    transfers.c.shipped_qty.is_not(None)
+                    | transfers.c.received_qty.is_not(None)
+                )
+            ).all()
+            units_shipped = 0
+            units_received = 0
+            dispatch_shortfall = 0
+            receipt_discrepancy = 0
+            for rec_qty, shipped_qty, received_qty in acct:
+                if shipped_qty is not None:
+                    units_shipped += int(shipped_qty)
+                    dispatch_shortfall += max(0, int(rec_qty) - int(shipped_qty))
+                if received_qty is not None:
+                    units_received += int(received_qty)
+                if shipped_qty is not None and received_qty is not None:
+                    receipt_discrepancy += abs(int(received_qty) - int(shipped_qty))
+
+            pending_acks = int(
+                conn.execute(
+                    select(func.count())
+                    .select_from(delivery_offers)
+                    .where(
+                        ~select(1)
+                        .select_from(delivery_acknowledgements)
+                        .where(
+                            (delivery_acknowledgements.c.transfer_id == delivery_offers.c.transfer_id)
+                            & (delivery_acknowledgements.c.store_id == delivery_offers.c.store_id)
+                            & (delivery_acknowledgements.c.stage == delivery_offers.c.stage)
+                            & (delivery_acknowledgements.c.delivery_id == delivery_offers.c.delivery_id)
+                        )
+                        .exists()
+                    )
+                ).scalar_one()
+            )
 
             total_units = sum(m.available for m in metrics)
             shortages = sum(1 for m in metrics if m.status.value == "SHORTAGE")
@@ -1144,7 +1835,13 @@ class SqlStateStore:
                 "transfers_approved": float(approved_exec),
                 "transfers_rejected": float(rejected),
                 "transfers_expired": float(expired),
+                "transfers_cancelled": float(cancelled),
                 "approval_rate": approval_rate,
+                "units_shipped": float(units_shipped),
+                "units_received": float(units_received),
+                "dispatch_shortfall_units": float(dispatch_shortfall),
+                "receipt_discrepancy_units": float(receipt_discrepancy),
+                "pending_delivery_acks_count": float(pending_acks),
             }
 
     # ------------------------------------------------------------------ health
@@ -1253,9 +1950,12 @@ class SqlStateStore:
         now_iso = utc_now().isoformat()
         with self._lock:
             with self._engine.begin() as conn:
+                conn.execute(delete(delivery_offers))
+                conn.execute(delete(delivery_acknowledgements))
                 conn.execute(delete(delivery_log))
                 conn.execute(delete(transfers))
                 conn.execute(delete(coordination_runs))
+                conn.execute(delete(store_metrics_by_day))
                 conn.execute(delete(store_metrics))
                 conn.execute(delete(store_state))
                 conn.execute(delete(sales_events))

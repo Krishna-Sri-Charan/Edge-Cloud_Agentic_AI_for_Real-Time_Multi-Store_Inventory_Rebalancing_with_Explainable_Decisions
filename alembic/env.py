@@ -5,9 +5,44 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from alembic import context
+from sqlalchemy import inspect, text
 
 from cloud_service.db import create_db_engine, metadata, normalize_database_url
 from common.config import database_url
+
+ALEMBIC_VERSION_NUM_LENGTH = 64
+
+
+def _ensure_alembic_version_width(
+    connection, min_length: int = ALEMBIC_VERSION_NUM_LENGTH
+) -> None:
+    """Ensure PostgreSQL alembic_version.version_num fits revision IDs longer than 32 chars."""
+    if connection.dialect.name != "postgresql":
+        return
+    target_length = int(min_length)
+    if target_length <= 0:
+        raise ValueError("min_length must be positive")
+    insp = inspect(connection)
+    if not insp.has_table("alembic_version"):
+        connection.execute(
+            text(
+                f"CREATE TABLE IF NOT EXISTS alembic_version ("
+                f"version_num VARCHAR({target_length}) NOT NULL, "
+                f"CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num)"
+                f")"
+            )
+        )
+        return
+    cols = {c["name"]: c for c in insp.get_columns("alembic_version")}
+    version_col = cols.get("version_num")
+    current_length = getattr(version_col.get("type"), "length", None) if version_col else None
+    if current_length is not None and int(current_length) < target_length:
+        connection.execute(
+            text(
+                f"ALTER TABLE alembic_version "
+                f"ALTER COLUMN version_num TYPE VARCHAR({target_length})"
+            )
+        )
 
 config = context.config
 
@@ -60,6 +95,7 @@ def run_migrations_online() -> None:
             render_as_batch=connectable.dialect.name == "sqlite",
         )
         with context.begin_transaction():
+            _ensure_alembic_version_width(connectable)
             context.run_migrations()
         return
 
@@ -73,6 +109,7 @@ def run_migrations_online() -> None:
                 render_as_batch=connection.dialect.name == "sqlite",
             )
             with context.begin_transaction():
+                _ensure_alembic_version_width(connection)
                 context.run_migrations()
     finally:
         engine.dispose()

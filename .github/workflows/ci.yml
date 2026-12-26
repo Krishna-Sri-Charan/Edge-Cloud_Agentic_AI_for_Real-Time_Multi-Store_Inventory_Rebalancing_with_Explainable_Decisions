@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["*"]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -59,8 +62,10 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
-      TEST_POSTGRES_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test
-      DATABASE_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test
+      PG_HOST: 127.0.0.1
+      PG_PORT: "5432"
+      PG_USER: postgres
+      PG_PASS: ci_postgres_password
 
     steps:
       - name: Checkout repository
@@ -76,22 +81,164 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.lock
 
-      - name: Verify Alembic upgrade -> downgrade -> upgrade on PostgreSQL 16
+      - name: Create isolated disposable databases
         run: |
+          set -euo pipefail
+          echo "::add-mask::${PG_PASS}"
+          python - <<'PY'
+          import os
+          import psycopg
+          from psycopg import sql
+
+          host = os.environ["PG_HOST"]
+          port = int(os.environ["PG_PORT"])
+          user = os.environ["PG_USER"]
+          password = os.environ["PG_PASS"]
+          target_dbs = ("inventory_test_mig06", "inventory_test_mig07", "inventory_test_f06")
+
+          with psycopg.connect(
+              host=host,
+              port=port,
+              user=user,
+              password=password,
+              dbname="inventory_test",
+              autocommit=True,
+          ) as conn:
+              for db_name in target_dbs:
+                  exists = conn.execute(
+                      "SELECT 1 FROM pg_database WHERE datname = %s", (db_name,)
+                  ).fetchone()
+                  if exists is None:
+                      conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+                  print(f"Prepared disposable database: {db_name}")
+          PY
+
+      - name: Verify Alembic upgrade -> downgrade 0006 -> upgrade on inventory_test
+        env:
+          DATABASE_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test
+        run: |
+          set -euo pipefail
           alembic upgrade head
           alembic current
-          alembic downgrade -1
+          alembic downgrade 0006_delivery_offers
           alembic current
           alembic upgrade head
           alembic current
 
-      - name: Run PostgreSQL persistence and approval tests (must execute with zero skips)
+      - name: Run PostgreSQL runtime and concurrency tests (3 tests, 0 skips)
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test
         run: |
+          set -euo pipefail
           python -m pytest -v -rs \
             tests/test_state_store_persistence.py::test_postgres_live_persistence_smoke \
             tests/test_approval_workflow.py::test_postgres_approval_workflow_roundtrip \
-            --junitxml=postgres-results.xml
-          python -c "import xml.etree.ElementTree as ET, sys; r=ET.parse('postgres-results.xml').getroot(); s=r if r.tag=='testsuite' else r.find('testsuite'); tests=int(s.attrib['tests']); skipped=int(s.attrib['skipped']); failures=int(s.attrib['failures'])+int(s.attrib['errors']); print(f'postgres tests={tests} skipped={skipped} failures={failures}'); sys.exit(0 if tests>=2 and skipped==0 and failures==0 else 1)"
+            tests/test_delivery_offers.py::test_postgres_concurrent_issue_transitions_and_ack \
+            --junitxml=pg-runtime.xml
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pg-runtime.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"pg-runtime tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          sys.exit(0 if tests == 3 and skipped == 0 and failures == 0 and errors == 0 else 1)
+          PY
+
+      - name: Run PostgreSQL migration 0006 round-trip test (1 test, 0 skips)
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test_mig06
+        run: |
+          set -euo pipefail
+          python -m pytest -v -rs \
+            tests/test_delivery_offers.py::test_postgres_migration_0006_roundtrip \
+            --junitxml=pg-mig06.xml
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pg-mig06.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"pg-mig06 tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          sys.exit(0 if tests == 1 and skipped == 0 and failures == 0 and errors == 0 else 1)
+          PY
+
+      - name: Run PostgreSQL migration 0007 constraints and round-trip test (1 test, 0 skips)
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test_mig07
+        run: |
+          set -euo pipefail
+          python -m pytest -v -rs \
+            tests/test_transfer_constraints_and_downgrade.py::test_postgres_migration_0007_constraints_and_roundtrip \
+            --junitxml=pg-mig07.xml
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pg-mig07.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"pg-mig07 tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          sys.exit(0 if tests == 1 and skipped == 0 and failures == 0 and errors == 0 else 1)
+          PY
+
+      - name: Run PostgreSQL F-06 0003 downgrade guard test (1 test, 0 skips)
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/inventory_test_f06
+        run: |
+          set -euo pipefail
+          python -m pytest -v -rs \
+            tests/test_transfer_constraints_and_downgrade.py::test_postgres_f06_0003_downgrade_guard \
+            --junitxml=pg-f06.xml
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pg-f06.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"pg-f06 tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          sys.exit(0 if tests == 1 and skipped == 0 and failures == 0 and errors == 0 else 1)
+          PY
+
+      - name: Enforce aggregate PostgreSQL test gate (6 tests, 0 skips)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          paths = ("pg-runtime.xml", "pg-mig06.xml", "pg-mig07.xml", "pg-f06.xml")
+          total_tests = total_skipped = total_failures = total_errors = 0
+          for path in paths:
+              root = ET.parse(path).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+              total_tests += sum(int(s.attrib.get("tests", 0)) for s in suites)
+              total_skipped += sum(int(s.attrib.get("skipped", 0)) for s in suites)
+              total_failures += sum(int(s.attrib.get("failures", 0)) for s in suites)
+              total_errors += sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(
+              f"postgres-total tests={total_tests} skipped={total_skipped} "
+              f"failures={total_failures} errors={total_errors}"
+          )
+          sys.exit(
+              0
+              if total_tests == 6
+              and total_skipped == 0
+              and total_failures == 0
+              and total_errors == 0
+              else 1
+          )
+          PY
 
   docker-smoke:
     runs-on: ubuntu-latest

@@ -109,7 +109,7 @@ def test_require_approval_false_delivers_immediately(
     monkeypatch.setattr(cloud_main.cfg.policy, "require_approval", False)
     s3_resp = _post_imbalance_all_stores(client, cfg, make_state_payload, sim_day=1)
     assert len(s3_resp["transfers_out"]) >= 1
-    assert s3_resp["transfers_out"][0]["status"] == "DISPATCHED"
+    assert s3_resp["transfers_out"][0]["status"] == "APPROVED"
 
 
 def test_proposed_not_delivered_until_approved_then_reaches_both_stores_once(
@@ -174,24 +174,58 @@ def test_proposed_not_delivered_until_approved_then_reaches_both_stores_once(
     )
     assert rej_after.status_code == 409
 
-    # Both donor (S3) and receiver (S1) must receive the approved transfer ONCE.
+    # Donor (S3) receives APPROVED transfer without premature DISPATCHED transition.
     donor_id = t["from_store_id"]
     recv_id = t["to_store_id"]
+    qty = t["quantity"]
     first_poll = client.post("/api/v1/state", json=make_state_payload(donor_id, sim_day=1)).json()
     assert [x["transfer_id"] for x in first_poll["transfers_out"]] == [tid]
-    assert first_poll["transfers_out"][0]["status"] == "DISPATCHED"
+    assert first_poll["transfers_out"][0]["status"] == "APPROVED"
+    donor_meta = first_poll["pending_deliveries"][0]
+    assert donor_meta["transfer_id"] == tid
+    assert donor_meta["stage"] == "DONOR_OUT"
 
-    # Second store (receiver) MUST STILL receive it despite status=DISPATCHED.
+    # Unacknowledged poll still returns the same donor delivery (safe redelivery).
+    donor_retry = client.post("/api/v1/state", json=make_state_payload(donor_id, sim_day=1)).json()
+    assert [x["transfer_id"] for x in donor_retry["transfers_out"]] == [tid]
+    ack_d = client.post(
+        f"/api/v1/transfers/{tid}/ack",
+        json={"store_id": donor_id, "stage": "DONOR_OUT", "delivery_id": donor_meta["delivery_id"]},
+    )
+    assert ack_d.status_code == 200
+    assert client.post("/api/v1/state", json=make_state_payload(donor_id, sim_day=1)).json()["transfers_out"] == []
+
+    # Receiver (S1) must NOT see the transfer before donor confirms dispatch.
+    early_recv_poll = client.post("/api/v1/state", json=make_state_payload(recv_id, sim_day=1)).json()
+    assert early_recv_poll["transfers_in"] == []
+
+    # Donor confirms dispatch -> now receiver sees it with authoritative shipped_qty until acked.
+    disp = client.post(
+        f"/api/v1/transfers/{tid}/dispatched",
+        json={"shipped_qty": qty},
+    )
+    assert disp.status_code == 200
+    assert disp.json()["status"] == "DISPATCHED"
+    assert disp.json()["shipped_qty"] == qty
+
     second_poll = client.post("/api/v1/state", json=make_state_payload(recv_id, sim_day=1)).json()
     assert [x["transfer_id"] for x in second_poll["transfers_in"]] == [tid]
+    assert second_poll["transfers_in"][0]["shipped_qty"] == qty
+    recv_meta = second_poll["pending_deliveries"][0]
+    assert recv_meta["stage"] == "RECEIVER_IN"
 
-    # Neither store gets it a second time.
+    # Ack receiver delivery -> neither store gets it again.
+    ack_r = client.post(
+        f"/api/v1/transfers/{tid}/ack",
+        json={"store_id": recv_id, "stage": "RECEIVER_IN", "delivery_id": recv_meta["delivery_id"]},
+    )
+    assert ack_r.status_code == 200
     assert client.post("/api/v1/state", json=make_state_payload(donor_id, sim_day=1)).json()["transfers_out"] == []
     assert client.post("/api/v1/state", json=make_state_payload(recv_id, sim_day=1)).json()["transfers_in"] == []
 
-    # Now receiver can mark RECEIVED (and repeat idempotently).
-    assert client.post(f"/api/v1/transfers/{tid}/received").status_code == 200
-    assert client.post(f"/api/v1/transfers/{tid}/received").status_code == 200
+    # Now receiver can mark RECEIVED with received_qty (and repeat idempotently).
+    assert client.post(f"/api/v1/transfers/{tid}/received", json={"received_qty": qty}).status_code == 200
+    assert client.post(f"/api/v1/transfers/{tid}/received", json={"received_qty": qty}).status_code == 200
 
 
 def test_reject_and_expiry_prevent_delivery_and_update_kpis(
@@ -235,8 +269,11 @@ def test_reject_and_expiry_prevent_delivery_and_update_kpis(
     assert exp_resp.status_code == 409
     assert cloud_main.state.get_transfer("T-EXP").status == TransferStatus.EXPIRED
 
-    # Only T-APP may reach S3 or S1.
+    # Only T-APP reaches S3 (donor), then S1 (receiver) only after donor confirms dispatch.
     assert [t.transfer_id for t in cloud_main.state.pop_transfers_for("S3")] == ["T-APP"]
+    assert cloud_main.state.pop_transfers_for("S1") == []
+    d_out, _ = cloud_main.state.record_dispatch("T-APP", 20)
+    assert d_out == "ok"
     assert [t.transfer_id for t in cloud_main.state.pop_transfers_for("S1")] == ["T-APP"]
 
     # Query filter ?status=REJECTED works.
@@ -378,7 +415,9 @@ def test_sqlite_approval_persistence_two_store_delivery_and_alembic_roundtrip(
             ],
         )
     )
-    assert store.pop_transfers_for("S3")[0].transfer_id == "LEGACY-1"
+    legacy_pending = store.pending_deliveries_for("S3")
+    assert legacy_pending[0][0].transfer_id == "LEGACY-1"
+    assert store.acknowledge_delivery("LEGACY-1", "S3", legacy_pending[0][1], legacy_pending[0][2])[0] == "ok"
     outcome, rec = store.record_decision(
         "P-KEEP",
         TransferStatus.APPROVED,
@@ -400,16 +439,32 @@ def test_sqlite_approval_persistence_two_store_delivery_and_alembic_roundtrip(
         assert kept.decided_at is not None
         assert expired is not None and expired.status == TransferStatus.EXPIRED
 
-        # Both stores receive P-KEEP exactly once even across restart.
-        assert [t.transfer_id for t in restarted.pop_transfers_for("S3")] == ["P-KEEP"]
-        assert [t.transfer_id for t in restarted.pop_transfers_for("S1")] == ["LEGACY-1", "P-KEEP"]
+        # Approved transfer reaches donor first; receiver sees it only after dispatch confirmation.
+        donor_pending = restarted.pending_deliveries_for("S3")
+        assert [(t.transfer_id, st.value) for t, st, _ in donor_pending] == [("P-KEEP", "DONOR_OUT")]
+        assert restarted.acknowledge_delivery("P-KEEP", "S3", donor_pending[0][1], donor_pending[0][2])[0] == "ok"
+        assert restarted.pop_transfers_for("S1") == []
+        assert restarted.record_dispatch("P-KEEP", 20)[0] == "ok"
+        recv_pending = restarted.pending_deliveries_for("S1")
+        assert [(t.transfer_id, st.value) for t, st, _ in recv_pending] == [("P-KEEP", "RECEIVER_IN")]
+        assert restarted.acknowledge_delivery("P-KEEP", "S1", recv_pending[0][1], recv_pending[0][2])[0] == "ok"
         assert restarted.pop_transfers_for("S3") == []
         assert restarted.pop_transfers_for("S1") == []
     finally:
         restarted.close()
 
-    # Verify downgrade back to 0001 succeeds cleanly.
-    command.downgrade(cfg_ini, "0001_initial_cloud_state")
+    # F-06: Downgrade past 0003 MUST refuse because P-KEEP has recorded dispatch accounting.
+    with pytest.raises(RuntimeError, match="Refusing to downgrade migration 0003"):
+        command.downgrade(cfg_ini, "0001_initial_cloud_state")
+    engine = create_db_engine(url)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT status, shipped_qty FROM transfers WHERE transfer_id = 'P-KEEP'")
+            ).one()
+            assert row == ("DISPATCHED", 20)
+    finally:
+        engine.dispose()
 
 
 def test_edge_defensive_guard_skips_unapproved_transfers() -> None:
@@ -527,9 +582,15 @@ def test_postgres_approval_workflow_roundtrip() -> None:
         expired = store_b.get_transfer("PG-EXP-1")
         assert expired is not None and expired.status == TransferStatus.EXPIRED
 
-        # Approved transfer reaches both donor and receiver exactly once across stores.
-        assert [t.transfer_id for t in store_b.pop_transfers_for("S3")] == ["PG-APP-1"]
-        assert [t.transfer_id for t in store_a.pop_transfers_for("S1")] == ["PG-APP-1"]
+        # Approved transfer reaches donor first, then receiver only after dispatch confirmation.
+        donor_pending = store_b.pending_deliveries_for("S3")
+        assert [t.transfer_id for t, _, _ in donor_pending] == ["PG-APP-1"]
+        assert store_b.acknowledge_delivery("PG-APP-1", "S3", donor_pending[0][1], donor_pending[0][2])[0] == "ok"
+        assert store_a.pop_transfers_for("S1") == []
+        assert store_a.record_dispatch("PG-APP-1", 20)[0] == "ok"
+        recv_pending = store_a.pending_deliveries_for("S1")
+        assert [t.transfer_id for t, _, _ in recv_pending] == ["PG-APP-1"]
+        assert store_a.acknowledge_delivery("PG-APP-1", "S1", recv_pending[0][1], recv_pending[0][2])[0] == "ok"
         assert store_a.pop_transfers_for("S3") == []
         assert store_b.pop_transfers_for("S1") == []
     finally:

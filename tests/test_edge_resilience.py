@@ -165,13 +165,21 @@ def test_duplicate_transfer_response_applied_once_across_restart(tmp_path: Path)
     db = tmp_path / "edge_S3.db"
     response = {
         "transfers_out": [
-            {"transfer_id": "T-OUT-1", "product_id": "P01", "quantity": 12, "to_store_id": "S1"}
+            {
+                "transfer_id": "T-OUT-1",
+                "product_id": "P01",
+                "quantity": 12,
+                "to_store_id": "S1",
+                "status": "APPROVED",
+            }
         ],
         "transfers_in": [
             {
                 "transfer_id": "T-IN-1",
                 "product_id": "P02",
                 "quantity": 18,
+                "shipped_qty": 18,
+                "status": "DISPATCHED",
                 "from_store_id": "S2",
                 "explanation": ["shortage cover"],
             }
@@ -235,7 +243,18 @@ def test_offline_outage_queues_receipt_and_sales_then_recovers(tmp_path: Path) -
         if url.endswith("/api/v1/sales"):
             return _FakeResponse(200, {"accepted": True, "upserted": len(json_body["events"])})
         if "/received" in url:
-            return _FakeResponse(200, {"status": "RECEIVED"})
+            return _FakeResponse(
+                200,
+                {
+                    "transfer_id": "T-REC-1",
+                    "status": "RECEIVED",
+                    "shipped_qty": 10,
+                    "received_qty": 10,
+                    "received_at": "2026-12-25T00:00:00Z",
+                    "reconciliation_discrepancy": False,
+                    "discrepancy_qty": 0,
+                },
+            )
         return _FakeResponse(404, {"detail": "not found"})
 
     session = _FakeSession(handler)

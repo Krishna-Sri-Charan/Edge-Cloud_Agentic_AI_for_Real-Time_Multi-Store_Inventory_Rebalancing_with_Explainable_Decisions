@@ -226,7 +226,8 @@ def test_state_history_metrics_kpis_survive_restart(tmp_path: Path) -> None:
     t1 = _make_transfer("T001", created_at=same_ts, qty=15)
     t2 = _make_transfer("T002", created_at=same_ts, qty=25)
     store.register_result(_make_result(sim_day=1, transfers=[t1, t2]))
-    assert store.mark_received("T001") is True
+    assert store.record_dispatch("T001", 15)[0] == "ok"
+    assert store.record_receipt("T001", 15)[0] == "ok"
     assert store.mark_received("MISSING") is False
 
     store.upsert_sales(
@@ -280,17 +281,24 @@ def test_pop_transfers_for_never_redelivers_across_restart(tmp_path: Path) -> No
     t1 = _make_transfer("TX-1", from_store="S3", to_store="S1", qty=30)
     store.register_result(_make_result(sim_day=1, transfers=[t1]))
 
-    first_s3 = store.pop_transfers_for("S3")
-    assert [t.transfer_id for t in first_s3] == ["TX-1"]
-    assert first_s3[0].status == "DISPATCHED"
+    donor_pending = store.pending_deliveries_for("S3")
+    assert [t.transfer_id for t, _, _ in donor_pending] == ["TX-1"]
+    assert donor_pending[0][0].status == "APPROVED"
+    assert store.pop_transfers_for("S1") == []
     store.close()
 
-    # After restart, S3 must NOT see TX-1 again, while S1 MUST still receive it once.
+    # Unacknowledged delivery survives restart and is redelivered until explicitly acknowledged.
     restarted = build_state_store(url, auto_migrate=False)
     try:
+        assert [t.transfer_id for t in restarted.pop_transfers_for("S3")] == ["TX-1"]
+        assert restarted.acknowledge_delivery("TX-1", "S3", donor_pending[0][1], donor_pending[0][2])[0] == "ok"
         assert restarted.pop_transfers_for("S3") == []
-        first_s1 = restarted.pop_transfers_for("S1")
-        assert [t.transfer_id for t in first_s1] == ["TX-1"]
+        assert restarted.pop_transfers_for("S1") == []
+        assert restarted.record_dispatch("TX-1", 30)[0] == "ok"
+        recv_pending = restarted.pending_deliveries_for("S1")
+        assert [t.transfer_id for t, _, _ in recv_pending] == ["TX-1"]
+        assert recv_pending[0][0].shipped_qty == 30
+        assert restarted.acknowledge_delivery("TX-1", "S1", recv_pending[0][1], recv_pending[0][2])[0] == "ok"
         assert restarted.pop_transfers_for("S1") == []
         assert len(restarted.recent_transfers()) == 1
     finally:
@@ -304,9 +312,11 @@ def test_concurrent_pop_transfers_for_delivers_exactly_once(tmp_path: Path) -> N
         store.register_result(
             _make_result(sim_day=1, transfers=[_make_transfer("RACE-1"), _make_transfer("RACE-2")])
         )
+        assert store.record_dispatch("RACE-1", 10)[0] == "ok"
+        assert store.record_dispatch("RACE-2", 10)[0] == "ok"
 
         workers = 6
-        barrier = threading.Barrier(workers)
+        barrier = threading.Barrier(workers, timeout=10)
 
         def _poll(_idx: int) -> list[str]:
             barrier.wait()
@@ -315,9 +325,13 @@ def test_concurrent_pop_transfers_for_delivers_exactly_once(tmp_path: Path) -> N
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(_poll, range(workers)))
 
-        delivered = [tid for batch in results for tid in batch]
-        assert sorted(delivered) == ["RACE-1", "RACE-2"]
-        assert sum(1 for batch in results if batch) == 1
+        # Unacknowledged deliveries remain visible to every concurrent poll without dropping.
+        assert all(sorted(batch) == ["RACE-1", "RACE-2"] for batch in results)
+
+        pending = store.pending_deliveries_for("S1")
+        for t, stage, did in pending:
+            assert store.acknowledge_delivery(t.transfer_id, "S1", stage, did)[0] == "ok"
+        assert store.pop_transfers_for("S1") == []
     finally:
         store.close()
 
@@ -415,7 +429,8 @@ def test_in_memory_and_sql_store_contract_parity(tmp_path: Path) -> None:
                 )
             )
             store.pop_transfers_for("S3")
-            store.mark_received("P1")
+            store.record_dispatch("P1", 10)
+            store.record_receipt("P1", 10)
 
         assert mem.stores_reporting() == sql.stores_reporting()
         assert mem.sim_day == sql.sim_day
@@ -487,7 +502,14 @@ def test_postgres_live_persistence_smoke() -> None:
         store.record_state(_make_update("S1", sim_day=1, lost=2))
         assert store.total_units_lost == 2
         store.register_result(_make_result(sim_day=1, transfers=[_make_transfer("PG-1")]))
-        assert [t.transfer_id for t in store.pop_transfers_for("S1")] == ["PG-1"]
+        assert [t.transfer_id for t in store.pending_deliveries_for("S3")[0:1][0][0:1]] == ["PG-1"]
+        donor_pending = store.pending_deliveries_for("S3")
+        assert store.acknowledge_delivery("PG-1", "S3", donor_pending[0][1], donor_pending[0][2])[0] == "ok"
+        assert store.pop_transfers_for("S1") == []
+        assert store.record_dispatch("PG-1", 10)[0] == "ok"
+        recv_pending = store.pending_deliveries_for("S1")
+        assert [t.transfer_id for t, _, _ in recv_pending] == ["PG-1"]
+        assert store.acknowledge_delivery("PG-1", "S1", recv_pending[0][1], recv_pending[0][2])[0] == "ok"
         assert store.pop_transfers_for("S1") == []
     finally:
         store.reset()

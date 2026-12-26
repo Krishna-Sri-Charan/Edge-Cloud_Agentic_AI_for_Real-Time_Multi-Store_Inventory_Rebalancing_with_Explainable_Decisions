@@ -17,14 +17,27 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence
 
+from common.logging_config import redact_sensitive_text
 from common.schemas import utc_now
 from edge_service.local_state import InventorySnapshot, ProductSnapshot, Shipment
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
+DEFAULT_OUTBOX_MAX_ATTEMPTS = 8
+DEFAULT_OUTBOX_BACKOFF_BASE_SECONDS = 30.0
+DEFAULT_OUTBOX_BACKOFF_MAX_SECONDS = 1800.0
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    """Format a datetime as fixed-width UTC ISO-8601 for exact SQLite ordering."""
+    if dt.tzinfo is None:
+        normalized = dt.replace(tzinfo=timezone.utc)
+    else:
+        normalized = dt.astimezone(timezone.utc)
+    return normalized.isoformat(timespec="microseconds")
 
 
 class LedgerCorruptionError(RuntimeError):
@@ -64,7 +77,7 @@ class AppliedTransferRecord:
 @dataclass
 class OutboxItem:
     dedupe_key: str
-    kind: str  # "RECEIPT_CONFIRM" | "SALES_BATCH"
+    kind: str  # "RECEIPT_CONFIRM" | "SALES_BATCH" | "DISPATCH_CONFIRM"
     payload: Dict[str, object]
     sim_day: int
 
@@ -79,6 +92,9 @@ class OutboxRow:
     attempts: int
     last_error: str
     created_at: str
+    failure_class: str = ""
+    next_attempt_at: Optional[str] = None
+    quarantined_at: Optional[str] = None
 
 
 _SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
@@ -153,8 +169,45 @@ _SCHEMA_V1_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_SCHEMA_V2_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE outbox_events_v2 (
+        event_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        dedupe_key            TEXT    NOT NULL UNIQUE,
+        kind                  TEXT    NOT NULL CHECK (kind IN ('RECEIPT_CONFIRM', 'SALES_BATCH', 'DISPATCH_CONFIRM')),
+        payload_json          TEXT    NOT NULL,
+        sim_day               INTEGER NOT NULL,
+        attempts              INTEGER NOT NULL DEFAULT 0,
+        last_error            TEXT    NOT NULL DEFAULT '',
+        created_at            TEXT    NOT NULL
+    )
+    """,
+    """
+    INSERT INTO outbox_events_v2 (
+        event_id, dedupe_key, kind, payload_json, sim_day, attempts, last_error, created_at
+    )
+    SELECT
+        event_id, dedupe_key, kind, payload_json, sim_day, attempts, last_error, created_at
+    FROM outbox_events
+    """,
+    "DROP TABLE outbox_events",
+    "ALTER TABLE outbox_events_v2 RENAME TO outbox_events",
+)
+
+_SCHEMA_V3_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE outbox_events ADD COLUMN failure_class TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE outbox_events ADD COLUMN next_attempt_at TEXT",
+    "ALTER TABLE outbox_events ADD COLUMN quarantined_at TEXT",
+    """
+    CREATE INDEX IF NOT EXISTS ix_outbox_eligible
+    ON outbox_events (quarantined_at, next_attempt_at, event_id)
+    """,
+)
+
 _MIGRATIONS: Dict[int, tuple[str, ...]] = {
     1: _SCHEMA_V1_STATEMENTS,
+    2: _SCHEMA_V2_STATEMENTS,
+    3: _SCHEMA_V3_STATEMENTS,
 }
 
 
@@ -357,9 +410,10 @@ class EdgeLedgerStore:
             return
         tx.executemany(
             """
-            INSERT OR IGNORE INTO outbox_events (
+            INSERT INTO outbox_events (
                 dedupe_key, kind, payload_json, sim_day, attempts, last_error, created_at
             ) VALUES (?, ?, ?, ?, 0, '', ?)
+            ON CONFLICT(dedupe_key) DO NOTHING
             """,
             [
                 (
@@ -498,12 +552,14 @@ class EdgeLedgerStore:
         transfer: AppliedTransferRecord,
         snapshot: InventorySnapshot,
         counters: EdgeCounters,
+        *,
+        enqueue_outbox: Sequence[OutboxItem] = (),
     ) -> bool:
         """
-        Atomically record a transfer ID and updated local inventory.
+        Atomically record a transfer ID, updated local inventory, and optional outbox items.
 
-        Returns ``False`` without modifying inventory tables if ``transfer_id``
-        was already applied (idempotent replay protection).
+        Returns ``False`` without modifying inventory tables or enqueuing outbox
+        items if ``transfer_id`` was already applied (idempotent replay protection).
         """
         if snapshot.store_id != self.store_id:
             raise ValueError(
@@ -531,6 +587,7 @@ class EdgeLedgerStore:
             if cur.rowcount == 0:
                 return False
             self._write_inventory_rows(tx, snapshot, counters, now_iso)
+            self._insert_outbox_items(tx, enqueue_outbox, now_iso)
             return True
 
     def record_sync_outcome(
@@ -568,47 +625,122 @@ class EdgeLedgerStore:
             if enqueue_sales is not None:
                 self._insert_outbox_items(tx, (enqueue_sales,), now_iso)
 
-    def pending_outbox(self, limit: int = 50) -> List[OutboxRow]:
+    @staticmethod
+    def _row_to_outbox(row: sqlite3.Row) -> OutboxRow:
+        return OutboxRow(
+            event_id=int(row["event_id"]),
+            dedupe_key=str(row["dedupe_key"]),
+            kind=str(row["kind"]),
+            payload=json.loads(row["payload_json"]),
+            sim_day=int(row["sim_day"]),
+            attempts=int(row["attempts"]),
+            last_error=str(row["last_error"]),
+            created_at=str(row["created_at"]),
+            failure_class=str(row["failure_class"] or ""),
+            next_attempt_at=(
+                str(row["next_attempt_at"])
+                if row["next_attempt_at"] is not None
+                else None
+            ),
+            quarantined_at=(
+                str(row["quarantined_at"])
+                if row["quarantined_at"] is not None
+                else None
+            ),
+        )
+
+    def pending_outbox(
+        self,
+        limit: int = 50,
+        *,
+        now: Optional[datetime] = None,
+    ) -> List[OutboxRow]:
+        now_iso = _format_utc_iso(now if now is not None else utc_now())
         rows = self._require_conn().execute(
             """
             SELECT event_id, dedupe_key, kind, payload_json, sim_day,
-                   attempts, last_error, created_at
+                   attempts, last_error, created_at,
+                   failure_class, next_attempt_at, quarantined_at
             FROM outbox_events
+            WHERE quarantined_at IS NULL
+              AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+            ORDER BY event_id ASC
+            LIMIT ?
+            """,
+            (now_iso, max(1, int(limit))),
+        ).fetchall()
+        return [self._row_to_outbox(r) for r in rows]
+
+    def quarantined_outbox(self, limit: int = 50) -> List[OutboxRow]:
+        """Inspect durably quarantined outbox events without mutating them."""
+        rows = self._require_conn().execute(
+            """
+            SELECT event_id, dedupe_key, kind, payload_json, sim_day,
+                   attempts, last_error, created_at,
+                   failure_class, next_attempt_at, quarantined_at
+            FROM outbox_events
+            WHERE quarantined_at IS NOT NULL
             ORDER BY event_id ASC
             LIMIT ?
             """,
             (max(1, int(limit)),),
         ).fetchall()
-        return [
-            OutboxRow(
-                event_id=int(r["event_id"]),
-                dedupe_key=str(r["dedupe_key"]),
-                kind=str(r["kind"]),
-                payload=json.loads(r["payload_json"]),
-                sim_day=int(r["sim_day"]),
-                attempts=int(r["attempts"]),
-                last_error=str(r["last_error"]),
-                created_at=str(r["created_at"]),
+        return [self._row_to_outbox(r) for r in rows]
+
+    def requeue_outbox_event(self, event_id: int) -> bool:
+        """Explicitly move one quarantined event back to eligible state without altering identity."""
+        with self._transaction() as tx:
+            cur = tx.execute(
+                """
+                UPDATE outbox_events
+                SET quarantined_at = NULL,
+                    next_attempt_at = NULL,
+                    attempts = 0,
+                    failure_class = '',
+                    last_error = ''
+                WHERE event_id = ?
+                  AND quarantined_at IS NOT NULL
+                """,
+                (int(event_id),),
             )
-            for r in rows
-        ]
+            return cur.rowcount > 0
 
     def mark_outbox_sent(self, event_id: int) -> None:
         with self._transaction() as tx:
             tx.execute("DELETE FROM outbox_events WHERE event_id = ?", (int(event_id),))
 
-    def mark_outbox_failed(self, event_id: int, error: str) -> None:
-        safe_error = str(error)[:240]
+    def mark_outbox_failed(
+        self,
+        event_id: int,
+        error: str,
+        *,
+        failure_class: str = "",
+        next_attempt_at: Optional[datetime] = None,
+        quarantine: bool = False,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        safe_error = redact_sensitive_text(str(error))[:240]
+        safe_class = str(failure_class).strip()[:64]
+        quarantined_iso = _format_utc_iso(now if now is not None else utc_now()) if quarantine else None
+        next_iso = (
+            _format_utc_iso(next_attempt_at)
+            if (not quarantine and next_attempt_at is not None)
+            else None
+        )
         with self._transaction() as tx:
-            tx.execute(
+            cur = tx.execute(
                 """
                 UPDATE outbox_events
                 SET attempts = attempts + 1,
-                    last_error = ?
+                    last_error = ?,
+                    failure_class = ?,
+                    next_attempt_at = ?,
+                    quarantined_at = ?
                 WHERE event_id = ?
                 """,
-                (safe_error, int(event_id)),
+                (safe_error, safe_class, next_iso, quarantined_iso, int(event_id)),
             )
+            return bool(quarantine and cur.rowcount > 0)
 
     def load_local_alerts(self) -> List[Dict[str, object]]:
         row = self._require_conn().execute(

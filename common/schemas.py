@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
 
 
 # Validation bounds shared across schemas and services.
@@ -62,13 +62,26 @@ class RiskLevel(str, Enum):
 
 
 class TransferStatus(str, Enum):
-    """Lifecycle states for a transfer recommendation (Phase 8 / D4)."""
+    """Lifecycle states for a transfer recommendation (Phase 8 / D4; CANCELLED added Phase 13B-1)."""
     PROPOSED = "PROPOSED"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
     EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
     DISPATCHED = "DISPATCHED"
     RECEIVED = "RECEIVED"
+
+
+class DeliveryStage(str, Enum):
+    """Two-phase transfer delivery stages requiring explicit edge acknowledgement (Phase 13B-6)."""
+    DONOR_OUT = "DONOR_OUT"
+    RECEIVER_IN = "RECEIVER_IN"
+
+
+def make_delivery_id(transfer_id: str, store_id: str, stage: DeliveryStage | str) -> str:
+    """Return the deterministic acknowledgement key for a (transfer, store, stage) delivery."""
+    stage_val = stage.value if isinstance(stage, DeliveryStage) else str(stage)
+    return f"{transfer_id}:{store_id}:{stage_val}"
 
 
 class ReasonCode(str, Enum):
@@ -183,7 +196,7 @@ class TransferRecommendation(BaseModel):
     to_store_name: str = ""
     product_id: str
     product_name: str = ""
-    quantity: int
+    quantity: int = Field(gt=0)
 
     reason_codes: List[ReasonCode] = Field(default_factory=list)
     explanation: List[str] = Field(default_factory=list)
@@ -206,6 +219,12 @@ class TransferRecommendation(BaseModel):
     decided_at: Optional[datetime] = None
     decision_note: Optional[str] = None
     expires_after_day: Optional[int] = None
+
+    # physical dispatch / receipt accounting (Phase 13B-1; null until recorded)
+    shipped_qty: Optional[int] = Field(default=None, ge=0)
+    dispatched_at: Optional[datetime] = None
+    received_qty: Optional[int] = Field(default=None, ge=0)
+    received_at: Optional[datetime] = None
 
 
 class DecisionRequest(BaseModel):
@@ -243,6 +262,42 @@ class DecisionResponse(BaseModel):
     decision_note: Optional[str] = None
 
 
+class DispatchRequest(BaseModel):
+    """Donor confirmation of physical units dispatched (POST /api/v1/transfers/{id}/dispatched)."""
+    shipped_qty: StrictInt = Field(
+        ge=0,
+        description="Physical units shipped by the donor store (0 cancels the transfer)",
+    )
+
+
+class DispatchResponse(BaseModel):
+    """Confirmation returned after recording donor physical dispatch."""
+    transfer_id: str
+    status: TransferStatus
+    shipped_qty: int
+    dispatched_at: datetime
+
+
+class ReceiptRequest(BaseModel):
+    """Optional receiver confirmation payload (POST /api/v1/transfers/{id}/received)."""
+    received_qty: Optional[StrictInt] = Field(
+        default=None,
+        ge=0,
+        description="Physical units received; required for transfers with recorded shipped_qty",
+    )
+
+
+class ReceiptResponse(BaseModel):
+    """Confirmation returned after recording transfer receipt."""
+    transfer_id: str
+    status: TransferStatus
+    shipped_qty: Optional[int] = None
+    received_qty: Optional[int] = None
+    received_at: Optional[datetime] = None
+    reconciliation_discrepancy: bool = False
+    discrepancy_qty: Optional[int] = None
+
+
 class Alert(BaseModel):
     """A shortage/overstock condition surfaced on the dashboard."""
     level: str                 # CRITICAL | WARNING | INFO
@@ -263,6 +318,29 @@ class CoordinationResult(BaseModel):
     rejected: List[Dict[str, object]] = Field(default_factory=list)
 
 
+class PendingDelivery(BaseModel):
+    """Metadata pairing a delivered transfer with its deterministic acknowledgement key."""
+    transfer_id: str
+    stage: DeliveryStage
+    delivery_id: str
+
+
+class DeliveryAckRequest(BaseModel):
+    """Edge acknowledgement confirming durable local application of a delivery."""
+    store_id: str = Field(min_length=1, max_length=64)
+    stage: DeliveryStage
+    delivery_id: str = Field(min_length=1, max_length=160)
+
+
+class DeliveryAckResponse(BaseModel):
+    """Confirmation returned after recording a delivery acknowledgement."""
+    transfer_id: str
+    store_id: str
+    stage: DeliveryStage
+    delivery_id: str
+    acknowledged_at: datetime
+
+
 class StateUpdateResponse(BaseModel):
     """What the cloud returns to an edge node after it reports its state."""
     accepted: bool = True
@@ -271,6 +349,7 @@ class StateUpdateResponse(BaseModel):
     metrics: List[ProductMetrics] = Field(default_factory=list)
     transfers_out: List[TransferRecommendation] = Field(default_factory=list)
     transfers_in: List[TransferRecommendation] = Field(default_factory=list)
+    pending_deliveries: List[PendingDelivery] = Field(default_factory=list)
     message: str = ""
 
 

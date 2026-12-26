@@ -47,6 +47,7 @@ from cloud_service.security import (
     require_store_for_body,
     require_store_or_admin_for_forecast,
     validate_security_config,
+    verify_transfer_donor,
     verify_transfer_receiver,
 )
 from cloud_service.state_store import StateStoreProtocol, build_state_store
@@ -73,10 +74,18 @@ from common.schemas import (
     CoordinationResult,
     DecisionRequest,
     DecisionResponse,
+    DeliveryAckRequest,
+    DeliveryAckResponse,
+    DeliveryStage,
     DetailedHealthResponse,
+    DispatchRequest,
+    DispatchResponse,
     ForecastRequest,
     ForecastResponse,
+    PendingDelivery,
     ProductMetrics,
+    ReceiptRequest,
+    ReceiptResponse,
     SalesIngestRequest,
     SalesIngestResponse,
     Snapshot,
@@ -121,6 +130,14 @@ def _sanitize_non_finite(value):
     if isinstance(value, tuple):
         return [_sanitize_non_finite(v) for v in value]
     return value
+
+
+def require_transfer_donor(
+    transfer_id: str,
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Authorize transfer dispatch confirmation against current state store."""
+    verify_transfer_donor(transfer_id, state.get_transfer, x_api_key)
 
 
 def require_transfer_receiver(
@@ -513,13 +530,17 @@ def register_routes(application: FastAPI) -> None:
         state.record_state(update)
         state.expire_stale_transfers(update.sim_day)
         metrics = evaluate_store(update)
-        state.record_metrics(update.store_id, metrics)
+        state.record_metrics(update.store_id, metrics, sim_day=update.sim_day)
 
         maybe_coordinate(update.sim_day)
 
-        pending = state.pop_transfers_for(update.store_id)
-        outgoing = [t for t in pending if t.from_store_id == update.store_id]
-        incoming = [t for t in pending if t.to_store_id == update.store_id]
+        pending = state.issue_deliveries_for(update.store_id)
+        outgoing = [t for t, stage, _did in pending if stage == DeliveryStage.DONOR_OUT]
+        incoming = [t for t, stage, _did in pending if stage == DeliveryStage.RECEIVER_IN]
+        pending_meta = [
+            PendingDelivery(transfer_id=t.transfer_id, stage=stage, delivery_id=did)
+            for t, stage, did in pending
+        ]
 
         return StateUpdateResponse(
             store_id=update.store_id,
@@ -527,6 +548,7 @@ def register_routes(application: FastAPI) -> None:
             metrics=metrics,
             transfers_out=outgoing,
             transfers_in=incoming,
+            pending_deliveries=pending_meta,
             message=(
                 f"{len(outgoing)} outgoing / {len(incoming)} incoming transfer(s); "
                 f"forecaster={forecaster.backend}"
@@ -833,17 +855,189 @@ def register_routes(application: FastAPI) -> None:
             decision_note=transfer.decision_note,
         )
 
-    @application.post("/api/v1/transfers/{transfer_id}/received", tags=["edge"])
-    def mark_received(transfer_id: str, _: None = Depends(require_transfer_receiver)):
-        outcome = state.mark_received_status(transfer_id)
+    @application.post(
+        "/api/v1/transfers/{transfer_id}/ack",
+        response_model=DeliveryAckResponse,
+        tags=["edge"],
+        dependencies=[Depends(require_store_for_body)],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header or wrong store"},
+            404: {"description": "Unknown transfer"},
+            409: {"description": "Invalid state or conflicting delivery_id"},
+            422: {"description": "Validation error"},
+        },
+    )
+    def acknowledge_delivery(transfer_id: str, req: DeliveryAckRequest):
+        """Record idempotent edge acknowledgement after durable local transfer application."""
+        outcome, ack = state.acknowledge_delivery(
+            transfer_id=transfer_id,
+            store_id=req.store_id,
+            stage=req.stage,
+            delivery_id=req.delivery_id,
+        )
         if outcome == "not_found":
             raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
-        if outcome == "invalid_state":
+        if outcome == "unauthorized":
+            raise HTTPException(status_code=401, detail="Invalid credential for this store")
+        if outcome == "conflict":
             raise HTTPException(
                 status_code=409,
-                detail=f"Transfer '{transfer_id}' cannot be marked RECEIVED from its current state",
+                detail=f"Conflicting delivery_id for transfer '{transfer_id}' stage {req.stage.value}",
             )
-        return {"transfer_id": transfer_id, "status": TransferStatus.RECEIVED.value}
+        if outcome != "ok" or ack is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Transfer '{transfer_id}' delivery stage {req.stage.value} is not eligible for acknowledgement",
+            )
+        logger.info(
+            "Transfer %s delivery acknowledged by %s (%s)",
+            ack.transfer_id,
+            ack.store_id,
+            ack.stage.value,
+            extra={
+                "event": "delivery_acknowledged",
+                "fields": {
+                    "transfer_id": ack.transfer_id,
+                    "store_id": ack.store_id,
+                    "stage": ack.stage.value,
+                    "delivery_id": ack.delivery_id,
+                },
+            },
+        )
+        return ack
+
+    @application.post(
+        "/api/v1/transfers/{transfer_id}/dispatched",
+        response_model=DispatchResponse,
+        tags=["edge"],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            404: {"description": "Unknown transfer"},
+            409: {"description": "Invalid state or conflicting shipped_qty replay"},
+            422: {"description": "Validation error or shipped_qty exceeds recommended quantity"},
+        },
+    )
+    def mark_dispatched(
+        transfer_id: str,
+        req: DispatchRequest,
+        _: None = Depends(require_transfer_donor),
+    ):
+        """Record authoritative donor physical dispatch quantity (idempotent on exact replay)."""
+        outcome, transfer = state.record_dispatch(transfer_id, req.shipped_qty)
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+        if outcome == "exceeds_recommended":
+            rec_qty = transfer.quantity if transfer else 0
+            raise HTTPException(
+                status_code=422,
+                detail=f"shipped_qty ({req.shipped_qty}) exceeds recommended quantity ({rec_qty})",
+            )
+        if outcome == "conflict":
+            existing = transfer.shipped_qty if transfer else None
+            raise HTTPException(
+                status_code=409,
+                detail=f"Conflicting shipped_qty for transfer '{transfer_id}' (already {existing})",
+            )
+        if outcome != "ok" or transfer is None or transfer.dispatched_at is None or transfer.shipped_qty is None:
+            current = transfer.status.value if transfer else "UNKNOWN"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Transfer '{transfer_id}' cannot be dispatched from state {current}",
+            )
+        logger.info(
+            "Transfer %s %s with shipped_qty=%d",
+            transfer.transfer_id,
+            transfer.status.value.lower(),
+            transfer.shipped_qty,
+            extra={
+                "event": "transfer_dispatched",
+                "fields": {
+                    "transfer_id": transfer.transfer_id,
+                    "status": transfer.status.value,
+                    "shipped_qty": transfer.shipped_qty,
+                },
+            },
+        )
+        return DispatchResponse(
+            transfer_id=transfer.transfer_id,
+            status=transfer.status,
+            shipped_qty=transfer.shipped_qty,
+            dispatched_at=transfer.dispatched_at,
+        )
+
+    @application.post(
+        "/api/v1/transfers/{transfer_id}/received",
+        response_model=ReceiptResponse,
+        tags=["edge"],
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header"},
+            404: {"description": "Unknown transfer"},
+            409: {"description": "Invalid state or conflicting received_qty replay"},
+            422: {"description": "Validation error or missing received_qty"},
+        },
+    )
+    def mark_received(
+        transfer_id: str,
+        req: Optional[ReceiptRequest] = None,
+        _: None = Depends(require_transfer_receiver),
+    ):
+        received_qty = req.received_qty if req is not None else None
+        outcome, transfer = state.record_receipt(transfer_id, received_qty=received_qty)
+        if outcome == "not_found":
+            raise HTTPException(status_code=404, detail=f"Unknown transfer '{transfer_id}'")
+        if outcome == "missing_received_qty":
+            raise HTTPException(
+                status_code=422,
+                detail="received_qty is required for transfers with recorded shipped_qty",
+            )
+        if outcome == "invalid_received_qty":
+            raise HTTPException(
+                status_code=422,
+                detail=f"received_qty ({received_qty}) must be >= 0",
+            )
+        if outcome == "conflict":
+            existing = transfer.received_qty if transfer else None
+            raise HTTPException(
+                status_code=409,
+                detail=f"Conflicting received_qty for transfer '{transfer_id}' (already {existing})",
+            )
+        if outcome != "ok" or transfer is None:
+            current = transfer.status.value if transfer else "UNKNOWN"
+            raise HTTPException(
+                status_code=409,
+                detail=f"Transfer '{transfer_id}' cannot be marked RECEIVED from state {current}",
+            )
+        if transfer.shipped_qty is not None and transfer.received_qty is not None:
+            discrepancy_qty = transfer.received_qty - transfer.shipped_qty
+            discrepancy = discrepancy_qty != 0
+        else:
+            discrepancy_qty = None
+            discrepancy = False
+        if discrepancy:
+            logger.warning(
+                "Transfer %s receipt discrepancy: received=%d shipped=%d",
+                transfer.transfer_id,
+                transfer.received_qty,
+                transfer.shipped_qty,
+                extra={
+                    "event": "transfer_receipt_discrepancy",
+                    "fields": {
+                        "transfer_id": transfer.transfer_id,
+                        "shipped_qty": transfer.shipped_qty,
+                        "received_qty": transfer.received_qty,
+                        "discrepancy_qty": discrepancy_qty,
+                    },
+                },
+            )
+        return ReceiptResponse(
+            transfer_id=transfer.transfer_id,
+            status=transfer.status,
+            shipped_qty=transfer.shipped_qty,
+            received_qty=transfer.received_qty,
+            received_at=transfer.received_at,
+            reconciliation_discrepancy=discrepancy,
+            discrepancy_qty=discrepancy_qty,
+        )
 
     @application.get("/api/v1/rejected", tags=["dashboard"])
     def get_rejected(_: None = Depends(require_admin_read)):

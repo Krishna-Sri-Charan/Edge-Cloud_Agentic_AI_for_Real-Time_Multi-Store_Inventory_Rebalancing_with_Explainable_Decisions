@@ -153,8 +153,19 @@ def test_full_coordination_and_dashboard_endpoints(
     assert forced.status_code == 200
     assert forced.json()["sim_day"] == 1
 
-    # Mark transfer received (happy path + unknown id)
-    recv_ok = client.post(f"/api/v1/transfers/{transfer_id}/received")
+    # Confirm donor dispatch then mark transfer received (happy path + unknown id)
+    transfer_qty = s3_resp["transfers_out"][0]["quantity"]
+    disp_ok = client.post(
+        f"/api/v1/transfers/{transfer_id}/dispatched",
+        json={"shipped_qty": transfer_qty},
+    )
+    assert disp_ok.status_code == 200
+    assert disp_ok.json()["status"] == "DISPATCHED"
+
+    recv_ok = client.post(
+        f"/api/v1/transfers/{transfer_id}/received",
+        json={"received_qty": transfer_qty},
+    )
     assert recv_ok.status_code == 200
     assert recv_ok.json()["status"] == "RECEIVED"
 
@@ -210,10 +221,27 @@ def test_api_key_authentication_enforced_when_configured(
     )
     transfer = s3_resp["transfers_out"][0]
     tid = transfer["transfer_id"]
+    donor_headers = store_headers[transfer["from_store_id"]]
     receiver_headers = store_headers[transfer["to_store_id"]]
+    qty = transfer["quantity"]
 
     assert client.post("/api/v1/coordinate", headers=admin_headers).status_code == 200
-    assert client.post(f"/api/v1/transfers/{tid}/received", headers=receiver_headers).status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/transfers/{tid}/dispatched",
+            json={"shipped_qty": qty},
+            headers=donor_headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/v1/transfers/{tid}/received",
+            json={"received_qty": qty},
+            headers=receiver_headers,
+        ).status_code
+        == 200
+    )
     assert client.post("/api/v1/reset", headers=admin_headers).status_code == 200
 
     # Clean up state explicitly
@@ -238,8 +266,23 @@ def test_api_persists_full_state_across_restart(
         with TestClient(cloud_main.app) as tc:
             s3_resp = _post_all_stores_with_imbalance(tc, cfg, make_state_payload)
             assert len(s3_resp["transfers_out"]) >= 1
-            transfer_id = s3_resp["transfers_out"][0]["transfer_id"]
-            assert tc.post(f"/api/v1/transfers/{transfer_id}/received").status_code == 200
+            transfer = s3_resp["transfers_out"][0]
+            transfer_id = transfer["transfer_id"]
+            qty = transfer["quantity"]
+            assert (
+                tc.post(
+                    f"/api/v1/transfers/{transfer_id}/dispatched",
+                    json={"shipped_qty": qty},
+                ).status_code
+                == 200
+            )
+            assert (
+                tc.post(
+                    f"/api/v1/transfers/{transfer_id}/received",
+                    json={"received_qty": qty},
+                ).status_code
+                == 200
+            )
             before_snap = tc.get("/api/v1/snapshot").json()
             before_transfers = tc.get("/api/v1/transfers").json()
     finally:
