@@ -1,0 +1,169 @@
+# =============================================================================
+# Edge-Cloud Agentic AI for Multi-Store Inventory Rebalancing
+# Single source of truth for the whole system.
+# Every service (edge, cloud, dashboard, simulator) reads THIS file.
+# =============================================================================
+
+meta:
+  project_name: "Edge-Cloud Agentic Inventory Rebalancing"
+  currency: "INR"
+
+# -----------------------------------------------------------------------------
+# 1. SIMULATION - how synthetic sales data is produced
+# -----------------------------------------------------------------------------
+simulation:
+  seed: 42                      # fixed seed => identical demo every run
+  start_date: "2025-01-01"      # first day of generated history
+  history_days: 180             # days of history used to train the forecaster
+  horizon_days: 45              # days the live/offline simulation runs after history
+
+  demand:
+    # Multiplier applied per weekday (index 0 = Monday ... 6 = Sunday)
+    weekly_pattern: [0.95, 0.85, 0.90, 1.00, 1.25, 1.45, 1.30]
+    trend_per_day: 0.0008       # slow upward drift (0.08% per day)
+    noise_cv: 0.22              # coefficient of variation of daily noise
+    spike_probability: 0.035    # chance per store-product-day of a demand spike
+    spike_multiplier_min: 2.0
+    spike_multiplier_max: 3.5
+
+  # Scripted demand shocks. These deliberately create shortage situations so the
+  # rebalancing logic has something visible to fix during the viva demo.
+  events:
+    - name: "Local festival near Store S1"
+      store_id: "S1"
+      product_ids: ["P01", "P03", "P07"]
+      start_day: 12             # day offset counted from the end of history
+      end_day: 22
+      multiplier: 2.8
+    - name: "Promotion at Store S2"
+      store_id: "S2"
+      product_ids: ["P05", "P09"]
+      start_day: 25
+      end_day: 33
+      multiplier: 2.2
+
+# -----------------------------------------------------------------------------
+# 2. STORES (edge nodes)
+#    demand_factor      : scales the base demand of every product at this store
+#    initial_cover_days : starting stock = initial_cover_days x mean daily demand
+# -----------------------------------------------------------------------------
+stores:
+  - id: "S1"
+    name: "Kondapur City Centre"
+    demand_factor: 1.35
+    initial_cover_days: 6.0     # busy store, deliberately under-stocked
+  - id: "S2"
+    name: "Gachibowli Express"
+    demand_factor: 1.00
+    initial_cover_days: 10.0
+  - id: "S3"
+    name: "Miyapur Suburban"
+    demand_factor: 0.60
+    initial_cover_days: 22.0    # quiet store, deliberately over-stocked
+
+# -----------------------------------------------------------------------------
+# 3. PRODUCTS
+#    base_demand : mean units sold per day at a store with demand_factor = 1.0
+# -----------------------------------------------------------------------------
+products:
+  - {id: "P01", name: "Toned Milk 1L",        category: "Dairy",     base_demand: 22, unit_cost: 62}
+  - {id: "P02", name: "Brown Bread 400g",     category: "Bakery",    base_demand: 16, unit_cost: 45}
+  - {id: "P03", name: "Curd 500g",            category: "Dairy",     base_demand: 18, unit_cost: 40}
+  - {id: "P04", name: "Basmati Rice 5kg",     category: "Staples",   base_demand: 6,  unit_cost: 520}
+  - {id: "P05", name: "Sunflower Oil 1L",     category: "Staples",   base_demand: 9,  unit_cost: 145}
+  - {id: "P06", name: "Toor Dal 1kg",         category: "Staples",   base_demand: 11, unit_cost: 165}
+  - {id: "P07", name: "Instant Noodles 4pk",  category: "Packaged",  base_demand: 20, unit_cost: 56}
+  - {id: "P08", name: "Biscuits Family Pack", category: "Packaged",  base_demand: 14, unit_cost: 70}
+  - {id: "P09", name: "Detergent Powder 1kg", category: "Household", base_demand: 8,  unit_cost: 130}
+  - {id: "P10", name: "Dish Wash Gel 750ml",  category: "Household", base_demand: 7,  unit_cost: 110}
+  - {id: "P11", name: "Shampoo 340ml",        category: "Personal",  base_demand: 5,  unit_cost: 285}
+  - {id: "P12", name: "Toothpaste 200g",      category: "Personal",  base_demand: 9,  unit_cost: 115}
+  - {id: "P13", name: "Green Tea 25 bags",    category: "Beverages", base_demand: 6,  unit_cost: 190}
+  - {id: "P14", name: "Cola 2L",              category: "Beverages", base_demand: 13, unit_cost: 95}
+  - {id: "P15", name: "Potato Chips 100g",    category: "Snacks",    base_demand: 17, unit_cost: 40}
+
+# -----------------------------------------------------------------------------
+# 4. POLICY - the numbers the Store Agent and Coordinator Agent reason with
+# -----------------------------------------------------------------------------
+policy:
+  forecast_horizon_days: 7      # how far ahead we forecast and plan
+  min_days_of_cover: 3.0        # below this => SHORTAGE
+  target_days_of_cover: 7.0     # what we try to hold at every store
+  excess_days_of_cover: 11.0  # above this => EXCESS (candidate donor)
+  donor_keep_days_of_cover: 8.0 # a donor never ships below this cover
+  service_level_z: 1.65         # 95% service level => safety stock multiplier
+  min_transfer_qty: 5           # ignore trivially small transfers
+  max_transfer_qty: 80          # truck/handling limit per line
+  transfer_lead_time_days: 1    # store-to-store shipment time
+  require_approval: true        # true requires admin approval before edge dispatch (Phase 8 / D4)
+  approval_expiry_days: 2       # PROPOSED recommendations expire after N simulated days
+
+# -----------------------------------------------------------------------------
+# 4b. FORECASTING - censored demand correction
+#     A store records SALES, not DEMAND. On a day the shelf ran empty the two
+#     differ, and the recorded figure understates what customers wanted. Left
+#     uncorrected this makes the forecast fall exactly where it should rise.
+#     Set decensor_enabled: false to reproduce the uncorrected behaviour.
+# -----------------------------------------------------------------------------
+forecasting:
+  decensor_enabled: true
+  decensor_uplift: 1.15         # a day that sold out was probably busier than average
+  decensor_window: 28           # days of history used to work out "typical" demand
+
+# -----------------------------------------------------------------------------
+# 5. COSTS - used for the transfer cost/benefit test and for evaluation
+# -----------------------------------------------------------------------------
+costs:
+  # Holding cost derivation (state this in your report - examiners ask where numbers
+  # come from). Retail carrying cost is typically 20-30% of item value per YEAR,
+  # covering capital, shrinkage, spoilage and shelf space. Average unit cost across
+  # the catalogue below is about 145 INR, so:
+  #     145 x 25% / 365 days = 0.099 INR per unit per day
+  holding_cost_per_unit_per_day: 0.10
+
+  # A lost sale costs the gross margin on it, plus some goodwill. At ~20% margin on
+  # a 145 INR average unit that is ~29 INR; 25 is a slightly conservative figure.
+  stockout_penalty_per_unit: 25.0
+
+  transfer_fixed_cost: 90.0     # dispatching one transfer line (handling + paperwork)
+  transfer_cost_per_unit: 3.5   # picking, packing and per-unit freight
+
+# -----------------------------------------------------------------------------
+# 6. SUPPLIER REPLENISHMENT
+#    Both the baseline and the proposed system use this. Rebalancing is an
+#    *addition* to normal replenishment, not a replacement for it.
+# -----------------------------------------------------------------------------
+supplier:
+  enabled: true
+  review_period_days: 7         # order once a week
+  lead_time_days: 3             # delivery takes 3 days
+  order_up_to_days: 14          # order-up-to level in days of cover
+
+# -----------------------------------------------------------------------------
+# 7. RUNTIME
+# -----------------------------------------------------------------------------
+edge:
+  tick_seconds: 3.0             # wall-clock seconds between ticks
+  days_per_tick: 1              # simulated days advanced per tick
+  recent_sales_window: 28       # days of sales history sent to the cloud
+  persist_ledger: true          # durable per-store SQLite ledger (Phase 7 / Q13)
+  ledger_dir: "data"            # relative to repo root, or absolute path
+  sales_source: "simulated"     # "simulated" | "csv_replay" (Phase 7 / Q11)
+  replay_csv_path: ""           # CSV path when sales_source is "csv_replay"
+  request_timeout_seconds: 30.0 # covers free-tier cloud cold starts
+  http_max_retries: 3           # transient network/5xx/429 retries per request
+  http_backoff_base_seconds: 0.5
+  http_backoff_max_seconds: 8.0
+  local_store_agent_enabled: true  # hybrid edge StoreAgent fallback (D1)
+
+cloud:
+  host: "0.0.0.0"
+  port: 8000
+  base_url: "http://127.0.0.1:8000"
+  coordinate_on_every_update: true
+  max_sim_day: 3650             # 10 simulated years; rejects bogus/timestamp values
+  stale_store_seconds: 60       # heartbeat age threshold before /health/detailed flags STALE
+  log_level: "INFO"             # DEBUG | INFO | WARNING | ERROR | CRITICAL
+
+dashboard:
+  refresh_seconds: 5
