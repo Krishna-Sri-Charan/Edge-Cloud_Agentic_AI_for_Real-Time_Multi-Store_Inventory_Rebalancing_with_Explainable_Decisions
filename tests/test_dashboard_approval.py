@@ -1054,3 +1054,55 @@ def test_shortage_fallback_helper_and_apptest_scenarios(
                 assert any("1/3" in m and "15 lines are LOW" in m for m in all_info)
             else:
                 assert any("1 line is LOW" in m for m in all_info)
+
+
+def test_dashboard_cloud_url_dotenv_and_shell_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dashboard honors .env-only CLOUD_URL via load_dotenv=True while shell env wins."""
+    import os
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    import common.config as common_config
+
+    snap = _sample_snapshot(sim_day=1)
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda url, **_kw: _FakeHttpResponse(
+            200,
+            {
+                "status": "ok",
+                "stale_threshold_seconds": 60,
+                "database_ok": True,
+                "pending_approvals_count": 0,
+                "stores": [],
+            }
+            if "/api/v1/health/detailed" in str(url)
+            else snap,
+        ),
+    )
+
+    def _fake_load_dotenv() -> None:
+        os.environ.setdefault("CLOUD_URL", "https://dotenv-cloud.example")
+
+    monkeypatch.setattr(common_config, "load_dotenv_if_present", _fake_load_dotenv)
+
+    # 1. .env-only CLOUD_URL is honored before sidebar text_input renders.
+    monkeypatch.delenv("CLOUD_URL", raising=False)
+    st.cache_data.clear()
+    at = AppTest.from_file(str(Path(ROOT_DIR) / "dashboard" / "app.py"), default_timeout=20)
+    at.run()
+    assert not at.exception
+    url_input = next(ti for ti in at.sidebar.text_input if ti.label == "Cloud service URL")
+    assert url_input.value == "https://dotenv-cloud.example"
+
+    # 2. Shell-exported CLOUD_URL takes precedence over .env.
+    monkeypatch.setenv("CLOUD_URL", "https://shell-cloud.example")
+    st.cache_data.clear()
+    at2 = AppTest.from_file(str(Path(ROOT_DIR) / "dashboard" / "app.py"), default_timeout=20)
+    at2.run()
+    assert not at2.exception
+    url_input2 = next(ti for ti in at2.sidebar.text_input if ti.label == "Cloud service URL")
+    assert url_input2.value == "https://shell-cloud.example"

@@ -191,6 +191,9 @@ class EdgeNode:
         persist: Optional[bool] = None,
         ledger_path: Optional[str | Path] = None,
         reset_ledger: bool = False,
+        confirm_reset_ledger: bool = False,
+        load_dotenv: bool = False,
+        api_key: Optional[str] = None,
         sales_source: Optional[SalesSource] = None,
         replay_csv: Optional[str | Path] = None,
         http_session: Optional[requests.Session] = None,
@@ -201,15 +204,25 @@ class EdgeNode:
         outbox_backoff_base_seconds: float = DEFAULT_OUTBOX_BACKOFF_BASE_SECONDS,
         outbox_backoff_max_seconds: float = DEFAULT_OUTBOX_BACKOFF_MAX_SECONDS,
     ):
-        load_dotenv_if_present()
+        if reset_ledger and not confirm_reset_ledger:
+            raise ValueError(
+                "reset_ledger=True requires explicit confirm_reset_ledger=True "
+                "(--confirm-reset-ledger on CLI) before opening or modifying any ledger."
+            )
+        if load_dotenv:
+            load_dotenv_if_present()
         self.cfg = load_config(config_path)
         self.store_id = store_id
         self.store = self.cfg.store(store_id)
-        self.cloud_url = (cloud_url or cloud_base_url(self.cfg)).rstrip("/")
+        self.cloud_url = (cloud_url or cloud_base_url(self.cfg, load_dotenv=False)).rstrip("/")
 
         self._owns_session = http_session is None
         self.session = http_session if http_session is not None else requests.Session()
-        edge_key = store_api_key(store_id)
+        edge_key = (
+            api_key.strip()
+            if api_key is not None
+            else store_api_key(store_id, load_dotenv=False)
+        )
         if edge_key:
             self.session.headers["X-API-Key"] = edge_key
 
@@ -257,7 +270,7 @@ class EdgeNode:
         should_persist = (
             persist
             if persist is not None
-            else edge_persist_ledger(self.cfg.edge.persist_ledger)
+            else edge_persist_ledger(self.cfg.edge.persist_ledger, load_dotenv=False)
         )
         self.ledger: Optional[EdgeLedgerStore] = None
         self.ledger_path: Optional[Path] = None
@@ -265,7 +278,7 @@ class EdgeNode:
             resolved_path = (
                 Path(ledger_path)
                 if ledger_path is not None
-                else edge_ledger_dir(self.cfg.edge.ledger_dir) / f"edge_{store_id}.db"
+                else edge_ledger_dir(self.cfg.edge.ledger_dir, load_dotenv=False) / f"edge_{store_id}.db"
             )
             self.ledger_path = resolved_path
             ledger = EdgeLedgerStore(resolved_path, store_id)
@@ -1378,18 +1391,37 @@ def main() -> None:
     parser.add_argument("--store-id", required=True, help="e.g. S1")
     parser.add_argument("--config", default=None)
     parser.add_argument("--cloud-url", default=None, help="overrides CLOUD_URL / config")
-    parser.add_argument("--days", type=int, default=None, help="simulated days to run")
+    parser.add_argument("--days", type=int, default=None, help="required positive simulated days to run")
     parser.add_argument("--tick-seconds", type=float, default=None)
     parser.add_argument("--ledger-path", default=None, help="custom path for per-store SQLite ledger")
     parser.add_argument("--no-persist", action="store_true", help="disable durable SQLite ledger")
-    parser.add_argument("--reset-ledger", action="store_true", help="wipe existing ledger before start")
+    parser.add_argument("--reset-ledger", action="store_true", help="wipe existing ledger before start (requires --confirm-reset-ledger)")
+    parser.add_argument(
+        "--confirm-reset-ledger",
+        action="store_true",
+        help="explicit confirmation required when using --reset-ledger",
+    )
+    parser.add_argument(
+        "--load-dotenv",
+        action="store_true",
+        help="explicitly opt in to loading environment variables from repository .env",
+    )
     parser.add_argument("--replay-csv", default=None, help="CSV file to replay via CsvReplaySource")
     args = parser.parse_args()
 
-    load_dotenv_if_present()
+    if args.days is None or args.days <= 0:
+        parser.error("--days must be an explicit positive integer to execute simulation ticks")
+    if args.reset_ledger and not args.confirm_reset_ledger:
+        parser.error(
+            "--reset-ledger requires --confirm-reset-ledger to confirm permanent deletion "
+            "of local ledger data"
+        )
+
+    if args.load_dotenv:
+        load_dotenv_if_present()
     configure_logging(
-        level=log_level(),
-        log_format=log_format(),
+        level=log_level(load_dotenv=args.load_dotenv),
+        log_format=log_format(load_dotenv=args.load_dotenv),
         service_name=f"edge_{args.store_id}",
     )
     persist = False if args.no_persist else None
@@ -1400,10 +1432,12 @@ def main() -> None:
         persist=persist,
         ledger_path=args.ledger_path,
         reset_ledger=args.reset_ledger,
+        confirm_reset_ledger=args.confirm_reset_ledger,
+        load_dotenv=args.load_dotenv,
         replay_csv=args.replay_csv,
     )
 
-    days = args.days if args.days is not None else node.cfg.simulation.horizon_days
+    days = args.days
     tick_seconds = args.tick_seconds
     if tick_seconds is None:
         tick_seconds = float(os.getenv("EDGE_TICK_SECONDS", node.cfg.edge.tick_seconds))
