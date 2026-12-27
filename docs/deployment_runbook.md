@@ -13,7 +13,7 @@ Configure these environment variables before redeploying (never commit secret va
 | Variable | Value / Guidance |
 |---|---|
 | `ENVIRONMENT` | `production` |
-| `CONFIG_PATH` | `configs/config.yaml` |
+| `CONFIG_PATH` | Production baseline: `configs/config.yaml` (`require_approval=false`; **not** approved to operate). Isolated staging: `configs/config.staging.yaml` (`require_approval=true`, `approval_expiry_days=2`) |
 | `STORE_KEY_S1`, `STORE_KEY_S2`, `STORE_KEY_S3` | Distinct secrets (`python -c "import secrets; print(secrets.token_hex(32))"`) |
 | `ADMIN_API_KEY` | Separate admin secret |
 | `API_KEY` | **Remove completely** (production startup rejects legacy `API_KEY`) |
@@ -137,7 +137,7 @@ Six genuine, redacted browser captures from the isolated local approval-enabled 
 ### Gate E — Live Render Health, Auth & Persistence Probes
 - **Authenticated detailed health:** `GET /api/v1/health/detailed` (admin key) responded in approximately `0.58 s` with PostgreSQL backend healthy (`database_backend: "postgresql"`, `database_ok: true`).
 - **Post-restart public health:** `GET /health` returned HTTP `200` (`status: "ok"`) with observed `uptime_seconds` approximately `5.6 s` at the probe. **Note:** This is a post-restart probe uptime observation, **not** a measured cold-start duration after idle; `DASHBOARD_TIMEOUT_SECONDS=30.0` remains unchanged pending an idle cold-start measurement.
-- **Pending PR #11 redeployment:** Production Render has **not** yet been redeployed with PR #11 (`bf42c0f048c731a3bbb23bb8dc948bdc0c0272e6`); production remains on the previously deployed commit `3fed470` until a separately authorized redeployment.
+- *(Subsequent merged changes through PR #16 `4159e19` superseded the earlier Phase 12B Gate E commit state; live production Render commit/config parity was **not** reverified in Phase 15C.)*
 
 ### Gate F — Dashboard QA Remediation (PR #11)
 - Four defects fixed in PR #11 (squash-merged at `bf42c0f048c731a3bbb23bb8dc948bdc0c0272e6`): dark-theme status contrast (`#111827` text on pastel tints), history-filter auto-selection with user-deselection preservation, same-tier explainer wording (`"stockout risk remains <tier>."`), and `Transfer history` column widths.
@@ -169,10 +169,28 @@ Six genuine, redacted browser captures from the isolated local approval-enabled 
   - **Do not** rewrite, delete, or backfill the `39` historical `transfers` rows.
   - **Do not** approve, dispatch, receive, or cancel transfer `167be9ad28`.
   - **Do not** adjust `S2` by `612` units or invent receipts for the `7` positive `OUT`-only transfers (`454` units).
-  - **Do not** start edge agents against the existing `data/edge_S1.db`, `data/edge_S2.db`, or `data/edge_S3.db` files (`user_version=1`; current code expects schema version `3` and auto-migrates on startup) until consistent backups are archived.
-- **Evidence retention & offline backup requirement (outstanding):**
+  - **Do not** start edge agents against the historical `data/edge_S1.db`, `data/edge_S2.db`, or `data/edge_S3.db` files (upgraded to `user_version=3` in Phase 14C; retained frozen as historical simulation records). Use fresh non-OneDrive ledger paths for new runs.
+- **Evidence retention & completed edge backup/upgrade (Phases 14B–14C, 2026-12-26):**
   - Neon branch **`pre-13c-migration-backup`** exists (parent: production) — retain untouched.
-  - Copies of `data/edge_S1.db`, `data/edge_S2.db`, `data/edge_S3.db` and their `-wal`/`-shm` sidecars have **NOT YET BEEN COPIED** (archival is **incomplete**).
-  - Before offline archival, stop all processes using the SQLite files and use a SQLite-supported backup method (e.g., online backup API) or a verified offline copy, preserving originals and sidecars unchanged.
-  - Retain the Phase 13C-36C reconciliation memo and Phase 13C-37A provenance report.
-- **Future clean simulation baseline:** Requires completed edge backups, an isolated environment (e.g., fresh temp ledger directory or separate Neon branch), fresh edge schema `v3` initialization, and **separate explicit owner approval**.
+  - Consistent offline backups of `data/edge_S1.db`, `data/edge_S2.db`, and `data/edge_S3.db` (plus raw `.db`/`-wal`/`-shm` sidecars) were **completed and SHA-256 verified** outside OneDrive at `C:\EdgeCloud-Backups\Phase14B-20261226` (`SHA256SUMS.txt`, `verification_report.md`). *(Note: `verification_report.md` printed the unquoted SQLite `current_date` keyword; quoted `"current_date"` was separately verified read-only as `'2025-07-12'` on all 3 snapshots.)*
+  - Following a passing disposable rehearsal (`C:\EdgeCloud-Backups\Phase14C-Rehearsal-20261226`), the three original edge databases were upgraded sequentially from `user_version=1` to **`user_version=3`** with exact row equality across all 6 tables (`70` `applied_transfers` / `39` distinct IDs).
+  - Edge startup-safety safeguards merged in PR #15 (`5e3324e`, Phase 14D): explicit positive `--days` required, `--reset-ledger` requires `--confirm-reset-ledger`, and `.env` loading is opt-in (`--load-dotenv` / `load_dotenv=False`).
+  - Retain the Phase 13C-36C reconciliation memo, Phase 13C-37A provenance report, Phase 14B archive, and Phase 14C rehearsal report.
+- **No unauthorized production operations:** Do **not** execute any production transfer, approval, dispatch, receipt, cancellation, or agent startup without separate explicit owner authorization. Do **not** rewrite, backfill, or balance-adjust historical Stage 2B records without formal disposition approval; zero-shipped `167be9ad28` must **not** be approved, dispatched, received, or cancelled, and the `612`-unit `S2` historical issue must **not** be adjusted without signed-off evidence.
+
+---
+
+## 9. Production vs. Staging Separation & Phase 15B Validation Boundary
+
+- **Environment separation (strict):**
+  - **Production** (`inventory-rebalancing-cloud`, Neon production database): `CONFIG_PATH=configs/config.yaml` (`policy.require_approval: false` as existing golden baseline), **`DB_AUTO_MIGRATE=false`**. Production agents and transfers remain **frozen** and **NOT APPROVED** for unfreeze/cutover pending formal sign-off. Live production Render configuration and database state were **not** reverified in Phase 15C.
+  - **Staging** (`inventory-rebalancing-cloud-staging`, **independent** Neon project/database `inventory-rebalancing-staging` at `0007_transfer_check_constraints` — **not** a branch containing production historical data): `CONFIG_PATH=configs/config.staging.yaml` (`policy.require_approval: true`, `approval_expiry_days: 2`, merged in PR #16 `4159e19`), **`DB_AUTO_MIGRATE=false`**.
+- **Operational guardrails:**
+  - **Never** run `POST /api/v1/reset` mid-suite or against any database holding evidence to preserve.
+  - **Staging validation is NOT production cutover instructions.** Passing all ten synthetic Phase 15B scenarios on staging (2026-12-27; redacted evidence under `C:\EdgeCloud-Simulations\Phase15B-3*`) verifies software lifecycle, accounting, auth, expiry, restart, and outbox-retry behavior only — it does **not** prove physical inventory movement and does **not** authorize autonomous production operation.
+  - Two un-flushed `DISPATCH_CONFIRM` outbox rows (`dispatch:ec52268ae4` in `edge_S2_s10.db`, `dispatch:c8a3f0bf5f` in `edge_S3_s10.db`) are expected local disposable Scenario 10 test artifacts, not production records or failed cloud transfers.
+- **Remaining performance & operational exceptions:**
+  - Gate G memory RSS growth (`< 25%`): **`NOT VERIFIED`** (`RSS_SAMPLES=0`).
+  - Idle cold-start latency benchmark: **Outstanding** (post-restart probe uptimes are not idle cold-start measurements).
+  - Donor `on_hand` cap (`D2`): **Intentionally deferred** pending a separate approved re-baseline phase.
+  - Production cutover & approval-policy decision: **Pending explicit owner sign-off.**
