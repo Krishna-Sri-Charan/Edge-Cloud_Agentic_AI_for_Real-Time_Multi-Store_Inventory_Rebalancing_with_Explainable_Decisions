@@ -194,3 +194,48 @@ Six genuine, redacted browser captures from the isolated local approval-enabled 
   - Idle cold-start latency benchmark: **Outstanding** (post-restart probe uptimes are not idle cold-start measurements).
   - Donor `on_hand` cap (`D2`): **Intentionally deferred** pending a separate approved re-baseline phase.
   - Production cutover & approval-policy decision: **Pending explicit owner sign-off.**
+
+---
+
+## 10. Fresh Day 1 Local Demo Launcher (`scripts/run_fresh_demo.ps1`)
+
+Use `scripts/run_fresh_demo.ps1` whenever you want a clean local demonstration starting at **Day 1** without touching existing persistent ledgers (`data/edge_S1.db`–`S3.db`) or Neon.
+
+### Normal Startup & Resume (Existing Behaviour Preserved)
+Standard edge commands continue to resume their existing SQLite ledgers automatically:
+```powershell
+python -m edge_service.main --store-id S1 --days 10 --tick-seconds 2
+python -m edge_service.main --store-id S2 --days 10 --tick-seconds 2
+python -m edge_service.main --store-id S3 --days 10 --tick-seconds 2
+```
+*(Requires an explicit positive `--days` value; never deletes or resets existing ledgers unless both `--reset-ledger` and `--confirm-reset-ledger` are passed.)*
+
+### Fresh Day 1 Demo Startup (Windows PowerShell 5.1)
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run_fresh_demo.ps1
+```
+Optional flags: `-Days 45`, `-TickSeconds 2`, `-Port 8000`, `-DashboardPort 8501`, `-RunsRoot <path>`, `-NoDashboard`, `-DryRun`.
+
+What the launcher enforces automatically:
+- **Enforces `require_approval: true`** (refuses to start if overridden to a config with `require_approval: false`).
+- **Checks port availability before creating any run directory** (`-Port` and `-DashboardPort`).
+- Creates a unique run directory (`%TEMP%\edge_cloud_fresh_demos\run_<timestamp>_<hex>`) with brand-new `ledgers\edge_S1.db`, `edge_S2.db`, `edge_S3.db`, `logs\`, and redacted `run_manifest.json`. Previous demo runs are **never** auto-deleted.
+- All three stores start from `configs/config.staging.yaml` initial inventory (`sim_day = 0` → advances to **Day 1** on the first tick).
+- Loads **only** existing `ADMIN_API_KEY`, `STORE_KEY_S1`, `STORE_KEY_S2`, and `STORE_KEY_S3` from process env or `.env` without displaying values or generating new keys.
+- Strips inherited routing, DB, secret, and tuning variables (including `DATABASE_URL`, `CLOUD_URL`, `CONFIG_PATH`, `ENVIRONMENT`, `API_KEY`, `DB_AUTO_MIGRATE`, `MAX_REQUEST_BODY_BYTES`, `STALE_STORE_SECONDS`, `DB_CONNECT_TIMEOUT`), sets `PYTHON_DOTENV_DISABLED=true` on every child process, uses **in-memory** cloud state (never Neon), and binds all components to `http://127.0.0.1:8000`.
+- Monitors **both** cloud and dashboard for unexpected exits and disposes child handles/streams cleanly on startup failure.
+
+### Dashboard Access & Human Approval Demonstration
+- **Streamlit Dashboard:** `http://localhost:8501` (`ADMIN_API_KEY` is pre-injected into the dashboard process).
+- **Cloud API Swagger UI:** `http://127.0.0.1:8000/docs`
+- Once all three stores report on the same simulated day, review each `[PROPOSED]` card's deterministic explanation bullets and click **Approve** or **Reject** with your reviewer name and optional note.
+
+### Clean Shutdown
+Press **`Ctrl-C`** in the launcher PowerShell window. The launcher attempts graceful close with a bounded timeout (`2 s`), then terminates only launcher-owned child PIDs (`dashboard`, `S3`, `S2`, `S1`, `cloud`) and retains the unique demo run folder for inspection.
+
+### Troubleshooting
+- **Missing credential error:** Ensure `.env` (or your shell) defines `ADMIN_API_KEY`, `STORE_KEY_S1`, `STORE_KEY_S2`, and `STORE_KEY_S3`. The launcher refuses to generate replacement keys.
+- **Approval disabled error:** Keep `-ConfigPath configs/config.staging.yaml` (or another config with `require_approval: true`).
+- **Port `8000` or `8501` already in use:** Stop the existing local process or pass `-Port <free_port>` / `-DashboardPort <free_port>`. No empty run directory is created.
+- **Cloud readiness timeout:** Inspect `logs\cloud.err.log` inside the printed run directory.
+- **Protected artifacts & production freeze:** Never point this launcher at production Render or Neon resources. Production transfers remain frozen pending formal sign-off.
