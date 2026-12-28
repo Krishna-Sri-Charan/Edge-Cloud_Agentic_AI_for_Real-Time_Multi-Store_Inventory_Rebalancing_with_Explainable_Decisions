@@ -28,7 +28,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -45,6 +45,7 @@ from cloud_service.security import (
     require_admin,
     require_admin_read,
     require_store_for_body,
+    require_store_for_path,
     require_store_or_admin_for_forecast,
     validate_security_config,
     verify_transfer_donor,
@@ -92,6 +93,8 @@ from common.schemas import (
     StateUpdateResponse,
     StoreHealthEntry,
     StoreHealthStatus,
+    StoreReconciliationEntry,
+    StoreSnapshot,
     StoreStateUpdate,
     TransferRecommendation,
     TransferStatus,
@@ -339,6 +342,97 @@ def evaluate_store(update: StoreStateUpdate) -> List[ProductMetrics]:
     validate_store_update(update)
     agent = store_agents[update.store_id]
     return agent.evaluate_all(update.products, update.as_of_date)
+
+
+def _derive_reconciliation_entry(
+    transfer: TransferRecommendation,
+    direction: str,
+) -> StoreReconciliationEntry:
+    """Derive reconciliation fields deterministically from existing transfer columns."""
+    is_out = direction == "OUT"
+    counterparty_id = transfer.to_store_id if is_out else transfer.from_store_id
+    counterparty_name = transfer.to_store_name if is_out else transfer.from_store_name
+
+    shortfall_qty: Optional[int] = None
+    discrepancy_qty: Optional[int] = None
+    reconciliation_discrepancy = False
+    status = transfer.status
+
+    if transfer.shipped_qty is not None:
+        shortfall_qty = max(0, int(transfer.quantity) - int(transfer.shipped_qty))
+    if transfer.shipped_qty is not None and transfer.received_qty is not None:
+        discrepancy_qty = int(transfer.received_qty) - int(transfer.shipped_qty)
+        reconciliation_discrepancy = discrepancy_qty != 0
+
+    if status == TransferStatus.PROPOSED:
+        recon_status = "PROPOSED"
+    elif status == TransferStatus.APPROVED:
+        recon_status = "AWAITING_DISPATCH"
+    elif status == TransferStatus.REJECTED:
+        recon_status = "REJECTED"
+    elif status == TransferStatus.EXPIRED:
+        recon_status = "EXPIRED"
+    elif status == TransferStatus.CANCELLED:
+        recon_status = "CANCELLED"
+    elif status == TransferStatus.DISPATCHED:
+        recon_status = "IN_TRANSIT" if transfer.shipped_qty is not None and transfer.shipped_qty > 0 else "LEGACY"
+    elif status == TransferStatus.RECEIVED:
+        if transfer.shipped_qty is None and transfer.received_qty is None:
+            recon_status = "LEGACY"
+        elif discrepancy_qty == 0:
+            recon_status = "EXACT"
+        elif discrepancy_qty is not None and discrepancy_qty < 0:
+            recon_status = "SHORT"
+        elif discrepancy_qty is not None and discrepancy_qty > 0:
+            recon_status = "OVER"
+        else:
+            recon_status = "LEGACY"
+    else:
+        recon_status = status.value
+
+    return StoreReconciliationEntry(
+        transfer_id=transfer.transfer_id,
+        sim_day=transfer.sim_day,
+        direction=direction,
+        counterparty_store_id=counterparty_id,
+        counterparty_store_name=counterparty_name,
+        product_id=transfer.product_id,
+        product_name=transfer.product_name,
+        status=status,
+        recommended_qty=transfer.quantity,
+        shipped_qty=transfer.shipped_qty,
+        received_qty=transfer.received_qty,
+        shortfall_qty=shortfall_qty,
+        discrepancy_qty=discrepancy_qty,
+        reconciliation_discrepancy=reconciliation_discrepancy,
+        reconciliation_status=recon_status,
+        dispatched_at=transfer.dispatched_at,
+        received_at=transfer.received_at,
+    )
+
+
+def _compute_store_kpis(
+    metrics: List[ProductMetrics],
+    transfer_kpis: dict,
+) -> dict:
+    """Combine store inventory metrics with complete limit-independent transfer KPIs."""
+    on_hand = sum(m.on_hand for m in metrics)
+    in_transit = sum(m.in_transit for m in metrics)
+    shortages = sum(1 for m in metrics if m.status.value == "SHORTAGE")
+    lows = sum(1 for m in metrics if m.status.value == "LOW")
+    excesses = sum(1 for m in metrics if m.status.value == "EXCESS")
+    covers = [m.days_of_cover for m in metrics if m.days_of_cover < 900]
+
+    result = {
+        "total_units_on_hand": float(on_hand),
+        "total_units_in_transit": float(in_transit),
+        "shortage_lines": float(shortages),
+        "low_lines": float(lows),
+        "excess_lines": float(excesses),
+        "avg_days_of_cover": round(sum(covers) / len(covers), 2) if covers else 0.0,
+    }
+    result.update(transfer_kpis)
+    return result
 
 
 def _apply_approval_policy(result: CoordinationResult, sim_day: int) -> CoordinationResult:
@@ -1057,6 +1151,74 @@ def register_routes(application: FastAPI) -> None:
             kpis=state.kpis(),
             transfer_log=state.recent_transfers(25),
             pending_transfers=state.recent_transfers(100, status=TransferStatus.PROPOSED.value),
+        )
+
+    @application.get(
+        "/api/v1/stores/{store_id}/snapshot",
+        response_model=StoreSnapshot,
+        tags=["store"],
+        summary="Strictly store-scoped read-only operations snapshot",
+        responses={
+            401: {"description": "Invalid or missing X-API-Key header or wrong store"},
+            404: {"description": "Unknown store_id"},
+            422: {"description": "Validation error"},
+            503: {"description": "STORE_KEY_* credentials are not configured"},
+        },
+    )
+    def get_store_snapshot(
+        store_id: str,
+        limit: int = Query(default=50, ge=1, le=500),
+        authenticated_store_id: str = Depends(require_store_for_path),
+    ):
+        """Return read-only inventory, alerts, transfers, delivery states, and reconciliation for one store."""
+        if authenticated_store_id != store_id:
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+        if store_id not in store_agents:
+            raise HTTPException(status_code=404, detail=f"Unknown store '{store_id}'")
+
+        now = utc_now()
+        threshold = stale_store_seconds(cfg.cloud.stale_store_seconds)
+        last_seen = state.store_last_seen()
+        store_day: Optional[int] = None
+        seen_at = None
+        store_status = StoreHealthStatus.MISSING
+        if store_id in last_seen:
+            store_day, seen_at = last_seen[store_id]
+            age_seconds = max(0.0, (now - seen_at).total_seconds())
+            store_status = (
+                StoreHealthStatus.STALE if age_seconds > threshold else StoreHealthStatus.OK
+            )
+
+        metrics = state.metrics_for_store(store_id)
+        alerts = state.alerts_for_store(store_id)
+        outgoing = state.transfers_for_store(store_id, direction="OUT", limit=limit)
+        incoming = state.transfers_for_store(store_id, direction="IN", limit=limit)
+        delivery_states = state.delivery_states_for_store(store_id)
+        transfer_kpis = state.store_transfer_kpis(store_id)
+
+        reconciliation = [
+            _derive_reconciliation_entry(t, "OUT") for t in outgoing
+        ] + [
+            _derive_reconciliation_entry(t, "IN") for t in incoming
+        ]
+        reconciliation.sort(key=lambda e: (e.sim_day, e.transfer_id, e.direction), reverse=True)
+
+        return StoreSnapshot(
+            generated_at=now,
+            store_id=store_id,
+            store_name=cfg.store(store_id).name,
+            sim_day=state.sim_day,
+            store_sim_day=store_day,
+            last_seen_at=seen_at,
+            status=store_status,
+            currency=cfg.meta.get("currency", "INR"),
+            metrics=metrics,
+            alerts=alerts,
+            outgoing_transfers=outgoing,
+            incoming_transfers=incoming,
+            delivery_states=delivery_states,
+            reconciliation=reconciliation,
+            kpis=_compute_store_kpis(metrics, transfer_kpis),
         )
 
     @application.post(

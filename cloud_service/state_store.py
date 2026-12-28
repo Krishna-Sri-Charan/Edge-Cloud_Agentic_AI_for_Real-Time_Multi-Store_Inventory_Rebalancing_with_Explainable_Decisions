@@ -24,7 +24,7 @@ from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from typing import Callable, Dict, List, Optional, Protocol, runtime_checkable
 
-from sqlalchemy import Engine, delete, func, select, text, update as sa_update
+from sqlalchemy import Engine, case, delete, func, select, text, update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -51,6 +51,7 @@ from common.schemas import (
     DeliveryStage,
     ProductMetrics,
     SalesEvent,
+    StoreDeliveryState,
     StoreStateUpdate,
     TransferRecommendation,
     TransferStatus,
@@ -200,6 +201,8 @@ class StateStoreProtocol(Protocol):
         sim_day: Optional[int] = None,
     ) -> None: ...
     def all_metrics(self) -> List[ProductMetrics]: ...
+    def metrics_for_store(self, store_id: str) -> List[ProductMetrics]: ...
+    def alerts_for_store(self, store_id: str) -> List[Alert]: ...
     def stores_reporting(self) -> List[str]: ...
     def all_stores_reported_day(self, expected_stores: List[str], day: int) -> bool: ...
     def register_result(self, result: CoordinationResult) -> None: ...
@@ -245,6 +248,15 @@ class StateStoreProtocol(Protocol):
     def recent_transfers(
         self, limit: int = 50, status: Optional[str] = None
     ) -> List[TransferRecommendation]: ...
+    def transfers_for_store(
+        self,
+        store_id: str,
+        *,
+        direction: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[TransferRecommendation]: ...
+    def delivery_states_for_store(self, store_id: str) -> List[StoreDeliveryState]: ...
+    def store_transfer_kpis(self, store_id: str) -> Dict[str, float]: ...
     def current_alerts(self) -> List[Alert]: ...
     def kpis(self) -> Dict[str, float]: ...
     def store_last_seen(self) -> Dict[str, tuple[int, datetime]]: ...
@@ -386,6 +398,13 @@ class InMemoryStateStore:
             for metrics in self.latest_metrics.values():
                 out.extend(metrics)
             return out
+
+    def metrics_for_store(self, store_id: str) -> List[ProductMetrics]:
+        with self._lock:
+            return list(self.latest_metrics.get(store_id, ()))
+
+    def alerts_for_store(self, store_id: str) -> List[Alert]:
+        return [a for a in self.current_alerts() if a.store_id == store_id]
 
     def stores_reporting(self) -> List[str]:
         with self._lock:
@@ -680,6 +699,126 @@ class InMemoryStateStore:
                 wanted = _status_value(status)
                 items = [t for t in items if _status_value(t.status) == wanted]
             return items[-limit:][::-1]
+
+    def transfers_for_store(
+        self,
+        store_id: str,
+        *,
+        direction: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[TransferRecommendation]:
+        if limit <= 0:
+            return []
+        if direction not in (None, "OUT", "IN"):
+            raise ValueError(f"Unsupported transfer direction: {direction!r}")
+        with self._lock:
+            items = []
+            for t in self.transfer_log.values():
+                if direction == "OUT" and t.from_store_id != store_id:
+                    continue
+                if direction == "IN" and t.to_store_id != store_id:
+                    continue
+                if direction is None and store_id not in (t.from_store_id, t.to_store_id):
+                    continue
+                items.append(t)
+            return items[-limit:][::-1]
+
+    def delivery_states_for_store(self, store_id: str) -> List[StoreDeliveryState]:
+        with self._lock:
+            merged: Dict[tuple[str, str], Dict[str, object]] = {}
+            for (tid, sid, stage_val), (did, offered_at) in self.delivery_offers.items():
+                if sid != store_id:
+                    continue
+                merged[(tid, stage_val)] = {
+                    "delivery_id": did,
+                    "offered_at": offered_at,
+                    "acknowledged_at": None,
+                }
+            for (tid, sid, stage_val), (did, acked_at) in self.delivery_acks.items():
+                if sid != store_id:
+                    continue
+                existing = merged.get((tid, stage_val))
+                if existing is not None:
+                    # Only mark an offer acknowledged when delivery_id matches exactly.
+                    if existing["delivery_id"] == did:
+                        existing["acknowledged_at"] = acked_at
+                else:
+                    merged[(tid, stage_val)] = {
+                        "delivery_id": did,
+                        "offered_at": None,
+                        "acknowledged_at": acked_at,
+                    }
+            return [
+                StoreDeliveryState(
+                    transfer_id=tid,
+                    stage=DeliveryStage(stage_val),
+                    delivery_id=str(data["delivery_id"]),
+                    offered_at=data["offered_at"],  # type: ignore[arg-type]
+                    acknowledged_at=data["acknowledged_at"],  # type: ignore[arg-type]
+                )
+                for (tid, stage_val), data in sorted(merged.items())
+            ]
+
+    def store_transfer_kpis(self, store_id: str) -> Dict[str, float]:
+        with self._lock:
+            pending_out = 0
+            pending_in = 0
+            cancelled_out = 0
+            units_shipped_out = 0
+            units_received_in = 0
+            dispatch_shortfall_units = 0
+            receipt_discrepancy_units = 0
+            discrepancy_transfers_count = 0
+
+            for t in self.transfer_log.values():
+                status = _status_value(t.status)
+                is_out = t.from_store_id == store_id
+                is_in = t.to_store_id == store_id
+                if not is_out and not is_in:
+                    continue
+                if is_out:
+                    if status == TransferStatus.APPROVED.value:
+                        pending_out += 1
+                    elif status == TransferStatus.CANCELLED.value:
+                        cancelled_out += 1
+                    if t.shipped_qty is not None:
+                        units_shipped_out += int(t.shipped_qty)
+                        dispatch_shortfall_units += max(0, int(t.quantity) - int(t.shipped_qty))
+                if is_in:
+                    if (
+                        status == TransferStatus.DISPATCHED.value
+                        and t.shipped_qty is not None
+                        and t.shipped_qty > 0
+                    ):
+                        pending_in += 1
+                    if t.received_qty is not None:
+                        units_received_in += int(t.received_qty)
+                    if t.shipped_qty is not None and t.received_qty is not None:
+                        receipt_discrepancy_units += abs(int(t.received_qty) - int(t.shipped_qty))
+                if (
+                    t.shipped_qty is not None
+                    and t.received_qty is not None
+                    and int(t.received_qty) != int(t.shipped_qty)
+                ):
+                    discrepancy_transfers_count += 1
+
+            pending_acks = sum(
+                1
+                for key, (offer_did, _offered_at) in self.delivery_offers.items()
+                if key[1] == store_id
+                and ((ack := self.delivery_acks.get(key)) is None or ack[0] != offer_did)
+            )
+            return {
+                "pending_outgoing_dispatch": float(pending_out),
+                "pending_incoming_receipt": float(pending_in),
+                "cancelled_outgoing_count": float(cancelled_out),
+                "units_shipped_out": float(units_shipped_out),
+                "units_received_in": float(units_received_in),
+                "dispatch_shortfall_units": float(dispatch_shortfall_units),
+                "receipt_discrepancy_units": float(receipt_discrepancy_units),
+                "discrepancy_transfers_count": float(discrepancy_transfers_count),
+                "pending_delivery_acks_count": float(pending_acks),
+            }
 
     def current_alerts(self) -> List[Alert]:
         with self._lock:
@@ -1186,6 +1325,18 @@ class SqlStateStore:
     def all_metrics(self) -> List[ProductMetrics]:
         with self._engine.connect() as conn:
             return self._load_all_metrics(conn)
+
+    def metrics_for_store(self, store_id: str) -> List[ProductMetrics]:
+        with self._engine.connect() as conn:
+            raw = conn.execute(
+                select(store_metrics.c.payload).where(store_metrics.c.store_id == store_id)
+            ).scalar_one_or_none()
+            if raw is None:
+                return []
+            return [ProductMetrics.model_validate(item) for item in json.loads(raw)]
+
+    def alerts_for_store(self, store_id: str) -> List[Alert]:
+        return [a for a in self.current_alerts() if a.store_id == store_id]
 
     def stores_reporting(self) -> List[str]:
         with self._engine.connect() as conn:
@@ -1724,6 +1875,209 @@ class SqlStateStore:
                 stmt = stmt.limit(limit)
             rows = conn.execute(stmt).mappings().all()
             return [self._hydrate_transfer(r) for r in rows]
+
+    def transfers_for_store(
+        self,
+        store_id: str,
+        *,
+        direction: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[TransferRecommendation]:
+        if limit <= 0:
+            return []
+        if direction not in (None, "OUT", "IN"):
+            raise ValueError(f"Unsupported transfer direction: {direction!r}")
+        with self._engine.connect() as conn:
+            stmt = select(*self._transfer_select_columns()).order_by(transfers.c.seq.desc())
+            if direction == "OUT":
+                stmt = stmt.where(transfers.c.from_store_id == store_id)
+            elif direction == "IN":
+                stmt = stmt.where(transfers.c.to_store_id == store_id)
+            else:
+                stmt = stmt.where(
+                    (transfers.c.from_store_id == store_id)
+                    | (transfers.c.to_store_id == store_id)
+                )
+            stmt = stmt.limit(limit)
+            rows = conn.execute(stmt).mappings().all()
+            return [self._hydrate_transfer(r) for r in rows]
+
+    def delivery_states_for_store(self, store_id: str) -> List[StoreDeliveryState]:
+        def _parse_ts(raw: object) -> Optional[datetime]:
+            if raw is None:
+                return None
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+        with self._engine.connect() as conn:
+            offer_rows = conn.execute(
+                select(
+                    delivery_offers.c.transfer_id,
+                    delivery_offers.c.stage,
+                    delivery_offers.c.delivery_id,
+                    delivery_offers.c.offered_at,
+                ).where(delivery_offers.c.store_id == store_id)
+            ).mappings().all()
+            ack_rows = conn.execute(
+                select(
+                    delivery_acknowledgements.c.transfer_id,
+                    delivery_acknowledgements.c.stage,
+                    delivery_acknowledgements.c.delivery_id,
+                    delivery_acknowledgements.c.acknowledged_at,
+                ).where(delivery_acknowledgements.c.store_id == store_id)
+            ).mappings().all()
+
+        merged: Dict[tuple[str, str], Dict[str, object]] = {}
+        for row in offer_rows:
+            key = (str(row["transfer_id"]), str(row["stage"]))
+            merged[key] = {
+                "delivery_id": str(row["delivery_id"]),
+                "offered_at": _parse_ts(row["offered_at"]),
+                "acknowledged_at": None,
+            }
+        for row in ack_rows:
+            key = (str(row["transfer_id"]), str(row["stage"]))
+            ack_did = str(row["delivery_id"])
+            ack_ts = _parse_ts(row["acknowledged_at"])
+            existing = merged.get(key)
+            if existing is not None:
+                # Only mark an offer acknowledged when delivery_id matches exactly.
+                if existing["delivery_id"] == ack_did:
+                    existing["acknowledged_at"] = ack_ts
+            else:
+                merged[key] = {
+                    "delivery_id": ack_did,
+                    "offered_at": None,
+                    "acknowledged_at": ack_ts,
+                }
+
+        return [
+            StoreDeliveryState(
+                transfer_id=tid,
+                stage=DeliveryStage(stage_val),
+                delivery_id=str(data["delivery_id"]),
+                offered_at=data["offered_at"],  # type: ignore[arg-type]
+                acknowledged_at=data["acknowledged_at"],  # type: ignore[arg-type]
+            )
+            for (tid, stage_val), data in sorted(merged.items())
+        ]
+
+    def store_transfer_kpis(self, store_id: str) -> Dict[str, float]:
+        """Compute complete store-scoped transfer KPIs via SQL aggregates (independent of limit)."""
+        with self._engine.connect() as conn:
+            out_row = conn.execute(
+                select(
+                    func.coalesce(
+                        func.sum(case((transfers.c.status == TransferStatus.APPROVED.value, 1), else_=0)),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(case((transfers.c.status == TransferStatus.CANCELLED.value, 1), else_=0)),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(
+                            case((transfers.c.shipped_qty.is_not(None), transfers.c.shipped_qty), else_=0)
+                        ),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    transfers.c.shipped_qty.is_not(None)
+                                    & (transfers.c.quantity > transfers.c.shipped_qty),
+                                    transfers.c.quantity - transfers.c.shipped_qty,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                ).where(transfers.c.from_store_id == store_id)
+            ).one()
+
+            in_row = conn.execute(
+                select(
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    (transfers.c.status == TransferStatus.DISPATCHED.value)
+                                    & transfers.c.shipped_qty.is_not(None)
+                                    & (transfers.c.shipped_qty > 0),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(
+                            case((transfers.c.received_qty.is_not(None), transfers.c.received_qty), else_=0)
+                        ),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    transfers.c.shipped_qty.is_not(None)
+                                    & transfers.c.received_qty.is_not(None),
+                                    func.abs(transfers.c.received_qty - transfers.c.shipped_qty),
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                ).where(transfers.c.to_store_id == store_id)
+            ).one()
+
+            discrepancy_count = int(
+                conn.execute(
+                    select(func.count(transfers.c.transfer_id)).where(
+                        ((transfers.c.from_store_id == store_id) | (transfers.c.to_store_id == store_id))
+                        & transfers.c.shipped_qty.is_not(None)
+                        & transfers.c.received_qty.is_not(None)
+                        & (transfers.c.received_qty != transfers.c.shipped_qty)
+                    )
+                ).scalar_one()
+            )
+
+            pending_acks = int(
+                conn.execute(
+                    select(func.count())
+                    .select_from(delivery_offers)
+                    .where(
+                        (delivery_offers.c.store_id == store_id)
+                        & (
+                            ~select(1)
+                            .select_from(delivery_acknowledgements)
+                            .where(
+                                (delivery_acknowledgements.c.transfer_id == delivery_offers.c.transfer_id)
+                                & (delivery_acknowledgements.c.store_id == delivery_offers.c.store_id)
+                                & (delivery_acknowledgements.c.stage == delivery_offers.c.stage)
+                                & (delivery_acknowledgements.c.delivery_id == delivery_offers.c.delivery_id)
+                            )
+                            .exists()
+                        )
+                    )
+                ).scalar_one()
+            )
+
+            return {
+                "pending_outgoing_dispatch": float(out_row[0]),
+                "pending_incoming_receipt": float(in_row[0]),
+                "cancelled_outgoing_count": float(out_row[1]),
+                "units_shipped_out": float(out_row[2]),
+                "units_received_in": float(in_row[1]),
+                "dispatch_shortfall_units": float(out_row[3]),
+                "receipt_discrepancy_units": float(in_row[2]),
+                "discrepancy_transfers_count": float(discrepancy_count),
+                "pending_delivery_acks_count": float(pending_acks),
+            }
 
     def current_alerts(self) -> List[Alert]:
         with self._engine.connect() as conn:

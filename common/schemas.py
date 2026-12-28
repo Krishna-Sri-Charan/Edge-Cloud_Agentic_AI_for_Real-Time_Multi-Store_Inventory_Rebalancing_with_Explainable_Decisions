@@ -555,3 +555,52 @@ class DetailedHealthResponse(BaseModel):
     pending_approvals_count: int
     stores_reporting: List[str] = Field(default_factory=list)
     stores: List[StoreHealthEntry] = Field(default_factory=list)
+
+
+class StoreDeliveryState(BaseModel):
+    """Read-only delivery offer and acknowledgement state for one store/stage."""
+    transfer_id: str
+    stage: DeliveryStage
+    delivery_id: str
+    offered_at: Optional[datetime] = None
+    acknowledged_at: Optional[datetime] = None
+
+
+class StoreReconciliationEntry(BaseModel):
+    """Derived reconciliation view of one transfer involving the authenticated store."""
+    transfer_id: str
+    sim_day: int = 0
+    direction: str  # "OUT" | "IN"
+    counterparty_store_id: str
+    counterparty_store_name: str = ""
+    product_id: str
+    product_name: str = ""
+    status: TransferStatus
+    recommended_qty: int = Field(gt=0)
+    shipped_qty: Optional[int] = Field(default=None, ge=0)
+    received_qty: Optional[int] = Field(default=None, ge=0)
+    shortfall_qty: Optional[int] = Field(default=None, ge=0)
+    discrepancy_qty: Optional[int] = None
+    reconciliation_discrepancy: bool = False
+    reconciliation_status: str
+    dispatched_at: Optional[datetime] = None
+    received_at: Optional[datetime] = None
+
+
+class StoreSnapshot(BaseModel):
+    """Strictly store-scoped read-only snapshot (GET /api/v1/stores/{store_id}/snapshot)."""
+    generated_at: datetime = Field(default_factory=utc_now)
+    store_id: str
+    store_name: str = ""
+    sim_day: int = 0
+    store_sim_day: Optional[int] = None
+    last_seen_at: Optional[datetime] = None
+    status: StoreHealthStatus = StoreHealthStatus.MISSING
+    currency: str = "INR"
+    metrics: List[ProductMetrics] = Field(default_factory=list)
+    alerts: List[Alert] = Field(default_factory=list)
+    outgoing_transfers: List[TransferRecommendation] = Field(default_factory=list)
+    incoming_transfers: List[TransferRecommendation] = Field(default_factory=list)
+    delivery_states: List[StoreDeliveryState] = Field(default_factory=list)
+    reconciliation: List[StoreReconciliationEntry] = Field(default_factory=list)
+    kpis: Dict[str, float] = Field(default_factory=dict)
