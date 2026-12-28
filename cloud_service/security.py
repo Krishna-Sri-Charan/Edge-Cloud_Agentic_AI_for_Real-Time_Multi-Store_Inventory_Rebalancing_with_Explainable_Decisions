@@ -165,6 +165,30 @@ async def require_store_for_body(
         raise HTTPException(status_code=401, detail="Invalid credential for this store")
 
 
+def require_store_for_path(
+    store_id: str,
+    x_api_key: Optional[str] = Header(default=None),
+) -> str:
+    """Fail-closed store auth scoped strictly to STORE_KEY_<path.store_id>.
+
+    * Fails closed with HTTP 503 whenever no STORE_KEY_* credentials are configured
+      (in both development and production — never disables authentication).
+    * Rejects missing credentials, wrong credentials, ADMIN_API_KEY, other-store
+      keys, and unknown store IDs with HTTP 401 (never 403).
+    """
+    keys = store_api_keys()
+    if not keys:
+        raise HTTPException(
+            status_code=503,
+            detail="Store endpoint unavailable: STORE_KEY_* is not configured",
+        )
+
+    matched = match_store_id(x_api_key, keys)
+    if matched is None or matched != store_id:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header")
+    return matched
+
+
 async def require_store_or_admin_for_forecast(
     request: Request,
     x_api_key: Optional[str] = Header(default=None),

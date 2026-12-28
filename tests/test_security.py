@@ -110,6 +110,8 @@ AUTH_MATRIX = [
     ("GET", "/api/v1/transfers", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
     ("GET", "/api/v1/rejected", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
     ("GET", "/api/v1/snapshot", {"none": 401, "wrong": 401, "store_s1": 401, "other_store": 401, "admin": 200}),
+    # Store-scoped read snapshot (strict least privilege: matching store key only; admin rejected)
+    ("GET", "/api/v1/stores/S1/snapshot", {"none": 401, "wrong": 401, "store_s1": 200, "other_store": 401, "admin": 401}),
     # Store-scoped write endpoints (strict least privilege: admin rejected)
     ("POST", "/api/v1/state", {"none": 401, "wrong": 401, "store_s1": 200, "other_store": 401, "admin": 401}),
     ("POST", "/api/v1/sales", {"none": 401, "wrong": 401, "store_s1": 200, "other_store": 401, "admin": 401}),
